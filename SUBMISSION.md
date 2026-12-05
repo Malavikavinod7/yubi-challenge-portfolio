@@ -11,7 +11,7 @@ Manage independent client accounts over 504 trading days while preventing trades
 
 ## 2. Solution Approach
 
-Each client profile becomes a mandate. Daily market observations update risk and regime estimates using data through that date. On a monthly date, material drift, cash flow or regime change, the manager proposes target weights. Compliance simulates the post-trade state and independently checks it. Failing proposals are scaled toward current weights by bisection; if no feasible trade exists, the account holds. Execution applies costs and records integer-cent fills. This favors explainable and auditable decisions over a more complex optimizer.
+Each client profile becomes a mandate. Daily market observations update risk and regime estimates using data through that date. The manager proposes weights monthly, after a regime transition, or to cure a passive breach. Compliance simulates the post-trade state and independently checks it. Failing proposals are scaled toward current weights by bisection; passive-cure trades must strictly reduce each open breach. Execution reserves for costs and records integer-cent fills.
 
 ## 3. User Interface Design
 
@@ -19,15 +19,15 @@ The static HTML report contains per-tier performance, client NAV paths, complian
 
 ## 4. System Architecture & Technical Approach
 
-The Python 3.11 pipeline uses focused profiler, analyst, manager, risk, compliance, execution and audit components. The current analyst computes trailing means and a pooled rolling volatility from data through the decision date; the stress flag uses a fixed volatility threshold. Allocation distributes exposure across eligible assets with issuer and sector limits, using a deterministic heuristic rather than a general numerical optimizer. The standalone risk component estimates volatility, historical CVaR and drawdown. This reference version is deliberately small and does not claim globally optimal allocations.
+The Python 3.11 pipeline uses focused profiler, analyst, manager, risk, compliance, execution and audit components. The analyst estimates trailing means and per-asset annualized volatility from the prior 20 returns; the regime flag uses a rolling volatility threshold. Allocation is a deterministic constrained heuristic, not a general numerical optimizer. `verify.py` independently replays price marks, fees, cent accounting, allocation rules, turnover and passive timelines without importing the compliance code.
 
 ## 5. Invariants, Concurrency & Edge Conditions
 
-An active breach is a trade that creates or worsens a mandate violation; target is zero. A passive breach results from market movement or a rating event without a trade; it should be detected the same day, cured within the configured grace period, and all trades while open reduce its measured severity. An unsuitable trade moves exposure away from the mandate, including a prohibited purchase; target is zero. Compliance independently checks post-trade allocation constraints, providing defense in depth. Tests cover randomized proposals, allocation accounting, audit hash integrity and causal analytics. This prototype does not yet model client cash flows, rating-event breach cure, CVaR/volatility gating, delistings, a replay engine or broad adversarial scenarios; those are required before claiming production-grade compliance. Accounts run sequentially.
+An active breach is a trade that creates or worsens a mandate violation; target is zero. A passive breach results from market movement or a rating event without a trade; it is detected the same day, cured within five trading days, and all trades while open strictly reduce it. An unsuitable trade adds restricted or below-floor credit exposure; target is zero. The 22-test suite covers Hypothesis proposals, a 504-day random-optimizer simulation, accounting, audit tampering/replay, determinism, look-ahead, crashes, perfect correlation, downgrades, withdrawals, delistings, NaNs, infeasible mandates and zero volatility. The simulator remains sequential and does not model scheduled client deposits or withdrawals.
 
 ## 6. Empirical Benchmarks & Performance Metrics
 
-Run `make bench` for five seeds and a mean/range report. Metrics include annualized return, volatility, Sharpe ratio, maximum drawdown, turnover and transaction costs by tier. Environment and timings are recorded by the runner. Results are synthetic and are not evidence of live investment performance.
+Seed 42 on the checked-in 50-account sample opened and cured 582 passive breaches; maximum duration was one day, with zero overdue or uncured. There were 2,797 approvals, 582 passive-cure repairs and zero rejections. Before turnover-aware initial allocation, there were 8 rejects (all turnover cap) and 58 turnover-cap repairs; afterward both counts were zero. The final local Python 3.12.10 run took 7.09 seconds for simulation and passed independent replay. Docker build/runtime was not measurable in this environment because the shell was denied access to Docker Desktop's Linux-engine pipe. Results are synthetic, not live performance.
 
 ## 7. Trade-Off Analysis & Scalability Limits
 
@@ -35,4 +35,4 @@ The per-account daily loop is the primary scaling cost. At 500 accounts, tier mo
 
 ## 8. AI Assistance Audit Log
 
-See `notes/ai_audit.md`. The implementation review caught an accounting edge case: a withdrawal larger than cash could make cash negative. The fix sells liquid holdings before posting the withdrawal and logs an infeasible withdrawal if the portfolio cannot fund it.
+See `notes/ai_audit.md` for measured rejection causes and fixes. Hypothesis 6.170.28 and its transitive dependency are pinned in `uv.lock`.

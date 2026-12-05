@@ -119,6 +119,9 @@ def verify(audit_path: Path, summary_path: Path) -> dict[str, Any]:
     active_breaches = unsuitable_trades = 0
     mark_count = fill_count = 0
     scan_keys: set[tuple[str, int]] = set()
+    market_history: list[dict[str, float]] = []
+    market_rows: dict[int, dict[str, float]] = {}
+    volatility_by_day: dict[int, dict[str, float]] = {}
     final_states: dict[str, dict[str, Any]] = {}
 
     def scan(account: str, day: int, weights: dict[str, float], instruments: dict[str, dict[str, str]]) -> dict[str, float]:
@@ -182,8 +185,16 @@ def verify(audit_path: Path, summary_path: Path) -> dict[str, Any]:
                 raise VerificationError(f"NAV mark mismatch for {account} on day {row['day']}")
             if set(row["weights"]) != set(weights) or any(not _close(row["weights"][k], weights[k]) for k in weights):
                 raise VerificationError(f"weight mark mismatch for {account} on day {row['day']}")
-            state["history"].append(prices)
-            state["asset_volatility"] = _volatility_estimate(state["history"])
+            if day in market_rows:
+                if prices != market_rows[day]:
+                    raise VerificationError(f"accounts received different prices on day {day}")
+            else:
+                if day != len(market_history):
+                    raise VerificationError(f"market replay is missing day {len(market_history)}")
+                market_rows[day] = prices
+                market_history.append(prices)
+                volatility_by_day[day] = _volatility_estimate(market_history)
+            state["asset_volatility"] = volatility_by_day[day]
             state.update(nav_cents=nav, weights=weights, prices=prices, day=day)
             account_instruments = {key: dict(value) for key, value in base_instruments.items()}
             for ticker, rating in ratings[account].items():

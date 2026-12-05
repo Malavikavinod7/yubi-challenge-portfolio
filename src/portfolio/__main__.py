@@ -449,6 +449,12 @@ def simulate(days: int = 504, count: int = 50, seed: int = 42, input_prices: str
     prices = load_prices(input_prices) if input_prices else generate_market(days, seed)
     if not prices:
         raise ValueError("price series must contain at least one day")
+    analyst = MarketAnalyst()
+    market_history: list[dict[str, float]] = []
+    market_analysis = []
+    for row in prices:
+        market_history.append(row)
+        market_analysis.append(analyst.analyze(market_history))
     universe_tickers = set(instruments)
     external_tickers = set().union(*(set(row) for row in prices)) - {"CASH"}
     for ticker in sorted(external_tickers - set(instruments)):
@@ -514,7 +520,7 @@ def simulate(days: int = 504, count: int = 50, seed: int = 42, input_prices: str
             audit.append({"day": day, "client": client.client_id, "type": "mark", "nav_cents": nav_cents,
                           "weights": weights, "prices": row})
             gate = ComplianceAgent(rules, account_instruments)
-            expected_returns, asset_volatility, stressed = MarketAnalyst().analyze(history)
+            expected_returns, asset_volatility, stressed = market_analysis[day]
             gate.asset_volatility = asset_volatility
             if day:
                 magnitudes = gate.breach_magnitudes(weights, mandate)

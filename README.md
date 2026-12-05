@@ -2,7 +2,7 @@
 
 ## Architecture
 
-`ClientProfiler` validates profiles and builds mandates. `MarketAnalyst` computes trailing returns and a causal pooled volatility regime using data available by the decision date. `PortfolioManager` proposes long-only allocations. `RiskAgent` estimates volatility, historical CVaR and drawdown. `ComplianceAgent` independently checks post-trade asset-class, issuer, sector, credit, liquidity and turnover rules, repairing a violation by bisection or holding. `ExecutionAgent` converts approved targets to integer-cent positions and applies transaction costs. `AuditLog` records proposals, decisions and fills in a SHA-256 hash chain.
+`ClientProfiler` validates profiles and builds mandates. `MarketAnalyst` computes trailing returns, per-asset volatility and a causal stress flag using data available by the decision date. `PortfolioManager` proposes long-only allocations and reserves cash for fees and compliance headroom. `ComplianceAgent` independently checks post-trade asset-class, issuer, sector, credit, liquidity, volatility and turnover limits, repairing a violation by bisection or holding. `ExecutionAgent` converts approved targets to integer-cent positions and applies transaction costs. `AuditLog` records proposals, decisions, marks and fills in a SHA-256 hash chain.
 
 The daily simulation updates market values and checks a monthly or stressed-regime rebalance trigger. Sample prices and clients are seeded synthetic CSVs. External CSV inputs are accepted with `--prices` and `--clients`.
 
