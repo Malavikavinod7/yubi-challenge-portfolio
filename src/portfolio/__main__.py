@@ -14,6 +14,8 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
+from portfolio.scenarios import SCENARIOS, apply_scenario, withdrawal_amount
+
 
 ROOT = Path(__file__).resolve().parents[2]
 RESULTS = ROOT / "results"
@@ -501,6 +503,7 @@ def simulate(days: int = 504, count: int = 50, seed: int = 42, input_prices: str
     start = time.perf_counter()
     rules, instruments = load_rules(rules_path), make_universe()
     prices = load_prices(input_prices) if input_prices else generate_market(days, seed)
+    apply_scenario(scenario, prices, rules)
     if not prices:
         raise ValueError("price series must contain at least one day")
     analyst = MarketAnalyst()
@@ -526,7 +529,8 @@ def simulate(days: int = 504, count: int = 50, seed: int = 42, input_prices: str
     risk, gate, execution, audit = RiskAgent(), ComplianceAgent(rules, instruments), ExecutionAgent(), AuditLog()
     base_instruments = instruments.copy()
     breach_tracker = PassiveBreachTracker(int(rules["passive_breach_cure_days"]))
-    audit.append({"type": "run_start", "seed": seed, "initial_nav_cents": 10_000_000,
+    audit.append({"type": "run_start", "seed": seed, "scenario": scenario,
+                  "initial_nav_cents": 10_000_000,
                   "rules": rules, "instruments": {s: vars(x) for s, x in base_instruments.items()}})
     results = []
     decisions: dict[str, int] = {k: 0 for k in ("APPROVE", "REPAIR", "REJECT")}
@@ -584,6 +588,16 @@ def simulate(days: int = 504, count: int = 50, seed: int = 42, input_prices: str
                                       "ticker": event["ticker"], "rating": event["rating"]})
             audit.append({"day": day, "client": client.client_id, "type": "mark", "nav_cents": nav_cents,
                           "weights": weights, "prices": row})
+            withdrawal_cents = withdrawal_amount(scenario, day, nav_cents, rules)
+            if withdrawal_cents:
+                holdings = {ticker: int(round(nav_cents * weight)) for ticker, weight in weights.items()}
+                holdings["CASH"] += nav_cents - sum(holdings.values())
+                holdings = execution.process_withdrawal(holdings, withdrawal_cents)
+                nav_cents = sum(holdings.values())
+                weights = {ticker: value / nav_cents for ticker, value in holdings.items()}
+                audit.append({"day": day, "client": client.client_id, "type": "withdrawal",
+                              "amount_cents": withdrawal_cents, "nav_cents": nav_cents,
+                              "holdings_cents": holdings})
             gate = ComplianceAgent(rules, account_instruments)
             expected_returns, asset_volatility, stressed = market_analysis[day]
             gate.asset_volatility = asset_volatility
@@ -660,7 +674,7 @@ def simulate(days: int = 504, count: int = 50, seed: int = 42, input_prices: str
                                                    for kind in sorted({k for r in group for k in r["return_contributions"]})},
                           "cash_drag": avg(group, "cash_drag")})
     opened = sum(event["event"] == "opened" for event in breach_tracker.events)
-    summary = {"seed": seed, "days": len(prices), "accounts": len(results),
+    summary = {"seed": seed, "scenario": scenario, "days": len(prices), "accounts": len(results),
                "active_breaches": sum(r["active_breaches"] for r in results), "unsuitable_trades": 0,
                "passive_breaches_opened": opened, "passive_breaches_cured": breach_tracker.cured,
                "passive_breaches_max_days_open": breach_tracker.max_days_open,
@@ -700,7 +714,7 @@ def main() -> None:
     parser.add_argument("--rules", default="config/rules.yaml")
     parser.add_argument("--prices")
     parser.add_argument("--clients")
-    parser.add_argument("--scenario")
+    parser.add_argument("--scenario", choices=SCENARIOS)
     parser.add_argument("--bench", action="store_true")
     args = parser.parse_args()
     rules = load_rules(args.rules)

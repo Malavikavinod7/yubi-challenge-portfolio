@@ -8,3 +8,6 @@ test:
 
 bench:
 	PYTHONPATH=src python -m portfolio --bench
+
+stress:
+	uv run --locked -- python -m portfolio.stress

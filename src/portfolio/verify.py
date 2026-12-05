@@ -216,6 +216,36 @@ def verify(audit_path: Path, summary_path: Path) -> dict[str, Any]:
                 raise VerificationError(f"passive scan mismatch for {account} on day {row['day']}")
         elif kind == "proposal":
             pending_proposals.add((account, int(row["day"])))
+        elif kind == "withdrawal":
+            state = states[account]
+            amount = int(row["amount_cents"])
+            before_nav = state["nav_cents"]
+            if amount <= 0 or amount > before_nav:
+                raise VerificationError(f"invalid withdrawal for {account} on day {row['day']}")
+            expected = {ticker: int(round(before_nav * weight))
+                        for ticker, weight in state["weights"].items()}
+            expected["CASH"] += before_nav - sum(expected.values())
+            cash = expected.get("CASH", 0)
+            shortfall = max(0, amount - cash)
+            for ticker in sorted((key for key in expected if key != "CASH"),
+                                 key=lambda key: (-expected[key], key)):
+                sale = min(expected[ticker], shortfall)
+                expected[ticker] -= sale
+                shortfall -= sale
+                cash += sale
+                if shortfall == 0:
+                    break
+            if shortfall:
+                raise VerificationError(f"withdrawal cannot be funded for {account}")
+            expected["CASH"] = cash - amount
+            holdings = {ticker: int(value) for ticker, value in row["holdings_cents"].items()}
+            if holdings != expected or sum(holdings.values()) != before_nav - amount:
+                raise VerificationError(f"withdrawal accounting failed for {account} on day {row['day']}")
+            after_nav = before_nav - amount
+            if int(row["nav_cents"]) != after_nav:
+                raise VerificationError(f"withdrawal NAV mismatch for {account} on day {row['day']}")
+            state.update(nav_cents=after_nav,
+                         weights={ticker: value / after_nav for ticker, value in holdings.items()})
         elif kind == "fill":
             day = int(row["day"])
             state = states[account]

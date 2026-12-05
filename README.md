@@ -13,6 +13,7 @@ Requires Docker with the Linux engine running.
 ```sh
 make run
 make bench
+make stress
 ```
 
 The CLI accepts `--accounts N`, `--days N`, `--seed N`, `--rules PATH`,
@@ -21,6 +22,9 @@ seed, and benchmark seeds are in `config/rules.yaml`. `--rules` selects a JSON
 rules file (the checked-in `.yaml` file uses JSON syntax); the default is
 `config/rules.yaml`. `--prices` reads a CSV with a `date` column and ticker
 columns. `--scenario` selects a named stress scenario; see `make stress`.
+`make stress` runs `crash_40`, `rate_shock`, `downgrade_wave`,
+`mass_withdrawal`, `liquidity_freeze`, and `correlation_one` through simulation
+and independent replay.
 
 For Docker runs, pass CLI options through `ARGS`, for example:
 
