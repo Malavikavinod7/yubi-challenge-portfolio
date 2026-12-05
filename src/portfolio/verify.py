@@ -5,10 +5,11 @@ import hashlib
 import json
 import logging
 import math
-import statistics
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
+
+import numpy as np
 
 
 class VerificationError(RuntimeError):
@@ -24,7 +25,8 @@ def _rule_magnitudes(
     mandate: dict[str, Any],
     rules: dict[str, Any],
     instruments: dict[str, dict[str, str]],
-    asset_volatility: dict[str, float],
+    covariance_tickers: tuple[str, ...],
+    covariance: np.ndarray,
 ) -> dict[str, float]:
     tolerance = rules["numeric_tolerances"]["compliance"]
     magnitude: dict[str, float] = {}
@@ -44,12 +46,8 @@ def _rule_magnitudes(
     equity_gap = max(mandate["equity_min"] - equity, equity - mandate["equity_max"], 0)
     if equity_gap > tolerance:
         magnitude["equity_band"] = equity_gap
-    portfolio_volatility = math.sqrt(
-        sum(
-            (weights.get(ticker, 0) * volatility) ** 2
-            for ticker, volatility in asset_volatility.items()
-        )
-    )
+    vector = np.asarray([weights.get(ticker, 0.0) for ticker in covariance_tickers])
+    portfolio_volatility = math.sqrt(max(float(vector @ covariance @ vector), 0.0))
     volatility_gap = portfolio_volatility - mandate["max_volatility"]
     if volatility_gap > tolerance:
         magnitude["max_volatility"] = volatility_gap
@@ -88,26 +86,42 @@ def _rule_magnitudes(
 
 def _volatility_estimate(
     history: list[dict[str, float]], rules: dict[str, Any]
-) -> dict[str, float]:
+) -> tuple[tuple[str, ...], np.ndarray]:
     analytics = rules["analytics"]
     window = analytics["return_window_days"]
-    if len(history) < window + 1:
-        return {}
+    tickers = tuple(sorted(ticker for ticker in history[-1] if ticker != "CASH"))
+    if len(history) < window + 1 or not tickers:
+        return tickers, np.zeros((len(tickers), len(tickers)))
     sample = history[-analytics["history_days"] :]
-    ticker_vols = {}
-    for ticker in sample[-1]:
-        if ticker == "CASH":
-            continue
-        values = [
-            current[ticker] / previous[ticker] - 1
-            for previous, current in zip(sample[-(window + 1) : -1], sample[-window:])
-            if previous[ticker] > 0
-        ]
-        if values:
-            ticker_vols[ticker] = statistics.pstdev(values) * math.sqrt(
-                rules["calculation"]["annualization_days"]
-            )
-    return ticker_vols
+    prices = np.asarray(
+        [[row[ticker] for ticker in tickers] for row in sample[-(window + 1) :]], dtype=float
+    )
+    returns = (
+        np.divide(
+            prices[1:],
+            prices[:-1],
+            out=np.ones_like(prices[1:]),
+            where=prices[:-1] > 0,
+        )
+        - 1
+    )
+    centered = returns - returns.mean(axis=0)
+    empirical = centered.T @ centered / returns.shape[0]
+    dimension = len(tickers)
+    mean_variance = float(np.trace(empirical) / dimension)
+    distance = empirical - mean_variance * np.eye(dimension)
+    dispersion = float(np.sum(distance * distance) / dimension)
+    if dispersion > 0:
+        fourth_moment = (centered * centered).T @ (centered * centered)
+        estimation_noise = float(
+            np.sum(fourth_moment / returns.shape[0] - empirical * empirical)
+            / (dimension * returns.shape[0])
+        )
+        shrinkage = min(max(estimation_noise, 0.0), dispersion) / dispersion
+        empirical = (1 - shrinkage) * empirical
+        diagonal = np.diag_indices(dimension)
+        empirical[diagonal] += shrinkage * mean_variance
+    return tickers, empirical * rules["calculation"]["annualization_days"]
 
 
 def _check_hash_chain(rows: list[dict[str, Any]]) -> None:
@@ -152,13 +166,18 @@ def verify(audit_path: Path, summary_path: Path) -> dict[str, Any]:
     scan_keys: set[tuple[str, int]] = set()
     market_history: list[dict[str, float]] = []
     market_rows: dict[int, dict[str, float]] = {}
-    volatility_by_day: dict[int, dict[str, float]] = {}
+    volatility_by_day: dict[int, tuple[tuple[str, ...], np.ndarray]] = {}
 
     def scan(
         account: str, day: int, weights: dict[str, float], instruments: dict[str, dict[str, str]]
     ) -> dict[str, float]:
         magnitudes = _rule_magnitudes(
-            weights, mandates[account], rules, instruments, states[account]["asset_volatility"]
+            weights,
+            mandates[account],
+            rules,
+            instruments,
+            states[account]["covariance_tickers"],
+            states[account]["covariance"],
         )
         for key in list(open_breaches):
             if key[0] != account:
@@ -220,7 +239,8 @@ def verify(audit_path: Path, summary_path: Path) -> dict[str, Any]:
                 "weights": {**{ticker: 0.0 for ticker in base_instruments}, "CASH": 1.0},
                 "prices": None,
                 "history": [],
-                "asset_volatility": {},
+                "covariance_tickers": (),
+                "covariance": np.zeros((0, 0)),
                 "day": -1,
             }
             ratings[account] = base_ratings.copy()
@@ -266,7 +286,7 @@ def verify(audit_path: Path, summary_path: Path) -> dict[str, Any]:
                 market_rows[day] = prices
                 market_history.append(prices)
                 volatility_by_day[day] = _volatility_estimate(market_history, rules)
-            state["asset_volatility"] = volatility_by_day[day]
+            state["covariance_tickers"], state["covariance"] = volatility_by_day[day]
             state.update(nav_cents=nav, weights=weights, prices=prices, day=day)
             account_instruments = {key: dict(value) for key, value in base_instruments.items()}
             for ticker, rating in ratings[account].items():
@@ -344,7 +364,12 @@ def verify(audit_path: Path, summary_path: Path) -> dict[str, Any]:
                 raise VerificationError(f"post-cost NAV mismatch for {account} on day {day}")
             before = state["weights"]
             before_magnitudes = _rule_magnitudes(
-                before, mandates[account], rules, account_instruments, state["asset_volatility"]
+                before,
+                mandates[account],
+                rules,
+                account_instruments,
+                state["covariance_tickers"],
+                state["covariance"],
             )
             after = (
                 {ticker: value / nav_after for ticker, value in holdings.items()}
@@ -352,7 +377,12 @@ def verify(audit_path: Path, summary_path: Path) -> dict[str, Any]:
                 else {"CASH": 1.0}
             )
             after_magnitudes = _rule_magnitudes(
-                after, mandates[account], rules, account_instruments, state["asset_volatility"]
+                after,
+                mandates[account],
+                rules,
+                account_instruments,
+                state["covariance_tickers"],
+                state["covariance"],
             )
             if any(
                 after_magnitudes.get(rule, 0) > magnitude + tolerances["compliance"]

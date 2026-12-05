@@ -2,6 +2,8 @@ import json
 import tempfile
 from pathlib import Path
 
+import numpy as np
+
 from conftest import GarbageOptimizer, PortfolioTestSupport
 from portfolio.agents.analyst import MarketAnalyst
 from portfolio.simulation import simulate
@@ -14,7 +16,10 @@ class TestSimulation(PortfolioTestSupport):
         future = [{"A00": 100000, "A01": 0.01, "CASH": 1} for _ in range(15)]
         expected = MarketAnalyst().analyze(history[:30])
         changed = history[:30] + future
-        self.assertEqual(expected, MarketAnalyst().analyze(changed[:30]))
+        actual = MarketAnalyst().analyze(changed[:30])
+        self.assertEqual(expected[:3], actual[:3])
+        np.testing.assert_array_equal(expected[3], actual[3])
+        self.assertEqual(expected[4], actual[4])
 
     def test_random_optimizer_full_horizon_still_passes_independent_audit(self):
         summary = simulate(504, 5, 105, portfolio_manager=GarbageOptimizer(9))

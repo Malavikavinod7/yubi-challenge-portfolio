@@ -1,16 +1,20 @@
 from __future__ import annotations
 
-import math
 from typing import Any
+
+import numpy as np
 
 from portfolio.config import load_rules
 from portfolio.models import Instrument, Mandate
+from portfolio.agents.risk import RiskAgent
 
 
 class ComplianceAgent:
     def __init__(self, rules: dict[str, Any], instruments: dict[str, Instrument]):
         self.rules, self.instruments = rules, instruments
-        self.asset_volatility: dict[str, float] = {}
+        self.risk = RiskAgent()
+        self.covariance_tickers: tuple[str, ...] = ()
+        self.covariance = np.zeros((0, 0))
         self.tolerance = float(rules["numeric_tolerances"]["compliance"])
         self.progress_tolerance = float(rules["numeric_tolerances"]["progress"])
         self.rating_score = {
@@ -36,11 +40,8 @@ class ComplianceAgent:
         eq_gap = max(mandate.equity_min - eq, eq - mandate.equity_max, 0.0)
         if eq_gap > self.tolerance:
             magnitudes["equity_band"] = eq_gap
-        portfolio_volatility = math.sqrt(
-            sum(
-                (weights.get(ticker, 0) * volatility) ** 2
-                for ticker, volatility in self.asset_volatility.items()
-            )
+        portfolio_volatility = self.risk.estimate_volatility(
+            weights, self.covariance_tickers, self.covariance
         )
         volatility_gap = portfolio_volatility - mandate.max_volatility
         if volatility_gap > self.tolerance:
@@ -118,6 +119,11 @@ class ComplianceAgent:
             if after:
                 return False
             margin = float(self.rules["compliance_headroom"])
+            if (
+                self.risk.estimate_volatility(candidate, self.covariance_tickers, self.covariance)
+                > mandate.max_volatility * (1 - margin) + self.tolerance
+            ):
+                return False
             equity = sum(
                 value
                 for ticker, value in candidate.items()

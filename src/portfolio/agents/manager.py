@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import numpy as np
+
 from portfolio.config import ASSETS, load_rules
 from portfolio.models import Instrument, Mandate
 from portfolio.agents.risk import RiskAgent
@@ -34,14 +36,11 @@ class PortfolioManager:
         expected: dict[str, float],
         stressed: bool,
         cash_need: float = 0,
-        asset_volatility: dict[str, float] | None = None,
+        covariance_tickers: tuple[str, ...] = (),
+        covariance: np.ndarray | None = None,
     ) -> dict[str, float]:
-        equity_target = (
-            mandate.equity_min
-            + self.rules["strategy"]["stress_equity_target_blend"]
-            * (mandate.equity_max - mandate.equity_min)
-            if stressed
-            else (mandate.equity_min + mandate.equity_max) / 2
+        equity_target = self.risk.equity_target(
+            mandate, stressed, self.rules["strategy"]["stress_equity_target_blend"]
         )
         defensive = max(0.0, 1.0 - equity_target - mandate.client.liquidity_buffer)
         if sum(v for s, v in current.items() if s != "CASH") <= self.tolerance:
@@ -89,12 +88,48 @@ class PortfolioManager:
             for s in result:
                 if s != "CASH":
                     result[s] *= factor
-        asset_volatility = asset_volatility or {}
-        estimated_volatility = self.risk.estimate_volatility(result, asset_volatility)
-        if estimated_volatility > mandate.max_volatility:
-            scale = mandate.max_volatility * self.volatility_target_factor / estimated_volatility
-            for s in result:
-                if s != "CASH":
-                    result[s] *= scale
+        covariance = covariance if covariance is not None else np.zeros((0, 0))
+        estimated_volatility = self.risk.estimate_volatility(result, covariance_tickers, covariance)
+        target_volatility = mandate.max_volatility * self.volatility_target_factor
+        if estimated_volatility > target_volatility:
+            equity_weight = sum(
+                result[s]
+                for s in result
+                if s in instruments and instruments[s].asset_class == "Equity"
+            )
+            equity_floor = mandate.equity_min + self.headroom
+            equity_scale = min(1.0, equity_floor / equity_weight) if equity_weight else 0.0
+            equity = {
+                s: result[s] * equity_scale
+                if s in instruments and instruments[s].asset_class == "Equity"
+                else 0.0
+                for s in result
+            }
+            defensive = {
+                s: result[s] if s in instruments and instruments[s].asset_class != "Equity" else 0.0
+                for s in result
+            }
+
+            def scaled_defensive(factor: float) -> dict[str, float]:
+                candidate = {s: equity[s] + defensive[s] * factor for s in result if s != "CASH"}
+                candidate["CASH"] = 1 - sum(candidate.values())
+                return candidate
+
+            result = scaled_defensive(0.0)
+            if (
+                self.risk.estimate_volatility(result, covariance_tickers, covariance)
+                <= target_volatility
+            ):
+                low, high = 0.0, 1.0
+                for _ in range(self.rules["strategy"]["bisection_iterations"]):
+                    factor = (low + high) / 2
+                    candidate = scaled_defensive(factor)
+                    if (
+                        self.risk.estimate_volatility(candidate, covariance_tickers, covariance)
+                        <= target_volatility
+                    ):
+                        result, low = candidate, factor
+                    else:
+                        high = factor
         result["CASH"] = 1 - sum(result[s] for s in result if s != "CASH")
         return result

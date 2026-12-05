@@ -13,6 +13,7 @@ from portfolio.agents.compliance import ComplianceAgent, PassiveBreachTracker
 from portfolio.agents.execution import ExecutionAgent
 from portfolio.agents.manager import PortfolioManager
 from portfolio.agents.profiler import ClientProfiler
+from portfolio.agents.risk import RiskAgent
 from portfolio.audit import AuditLog
 from portfolio.clients import load_clients
 from portfolio.config import ASSETS, RESULTS, load_rules
@@ -85,6 +86,7 @@ def simulate(
                 calculation["cash_price"] if ticker == "CASH" else calculation["initial_price"],
             )
     prof = ClientProfiler(rules)
+    risk = RiskAgent()
     mgr = portfolio_manager or PortfolioManager(rules)
     gate, execution, audit = ComplianceAgent(rules, instruments), ExecutionAgent(), AuditLog()
     base_instruments = instruments.copy()
@@ -223,8 +225,15 @@ def simulate(
                     }
                 )
             gate = ComplianceAgent(rules, account_instruments)
-            expected_returns, asset_volatility, stressed = market_analysis[day]
-            gate.asset_volatility = asset_volatility
+            (
+                expected_returns,
+                _asset_volatility,
+                covariance_tickers,
+                covariance,
+                stressed,
+            ) = market_analysis[day]
+            gate.covariance_tickers = covariance_tickers
+            gate.covariance = covariance
             if day:
                 magnitudes = gate.breach_magnitudes(weights, mandate)
                 event_start = len(breach_tracker.events)
@@ -255,7 +264,8 @@ def simulate(
                     account_instruments,
                     expected_returns,
                     stressed,
-                    asset_volatility=asset_volatility,
+                    covariance_tickers=covariance_tickers,
+                    covariance=covariance,
                 )
                 audit.append(
                     {
@@ -273,7 +283,8 @@ def simulate(
                         account_instruments,
                         expected_returns,
                         stressed,
-                        asset_volatility=asset_volatility,
+                        covariance_tickers=covariance_tickers,
+                        covariance=covariance,
                     )
                     audit.append(
                         {
@@ -345,6 +356,16 @@ def simulate(
             rules,
             external_flows,
         )
+        risk_returns = []
+        risk_values = [calculation["initial_nav_cents"] / calculation["minor_units_per_unit"]]
+        previous_nav = risk_values[0]
+        for day, account_nav in enumerate(nav_path):
+            flow = external_flows.get(day, 0.0)
+            period_return = (account_nav + flow) / previous_nav - 1 if previous_nav > 0 else 0.0
+            risk_returns.append(period_return)
+            risk_values.append(risk_values[-1] * (1 + period_return))
+            previous_nav = account_nav
+        risk_window = rules["analytics"]["risk_history_days"]
         results.append(
             {
                 "client_id": client.client_id,
@@ -353,6 +374,10 @@ def simulate(
                 "final_nav_cents": nav_cents,
                 "final_weights": weights,
                 **metrics,
+                "historical_cvar_95": risk.historical_cvar(
+                    risk_returns[-risk_window:], rules["analytics"]["annual_tail_fraction"]
+                ),
+                "current_drawdown": risk.current_drawdown(risk_values),
                 "return_contributions": {
                     k: v / calculation["minor_units_per_unit"]
                     for k, v in return_contributions.items()

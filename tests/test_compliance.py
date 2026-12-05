@@ -1,5 +1,6 @@
 from conftest import PortfolioTestSupport
 from hypothesis import assume, given, settings, strategies as st
+import numpy as np
 from portfolio.agents.compliance import ComplianceAgent, PassiveBreachTracker
 from portfolio.agents.manager import PortfolioManager
 from portfolio.agents.profiler import ClientProfiler
@@ -12,6 +13,32 @@ def test_shared_rule_and_instrument_fixtures(rules, instruments):
 
 
 class TestCompliance(PortfolioTestSupport):
+    @settings(max_examples=100, deadline=None, derandomize=True)
+    @given(
+        equity_a=st.floats(min_value=0.031, max_value=0.1, allow_nan=False, allow_infinity=False),
+        equity_b=st.floats(min_value=0.031, max_value=0.1, allow_nan=False, allow_infinity=False),
+    )
+    def test_hypothesis_never_approves_covariance_volatility_above_cap(self, equity_a, equity_b):
+        assume(equity_a + equity_b <= 0.2)
+        mandate, _, gate = self.portfolio(1)
+        current = {ticker: 0.0 for ticker in ASSETS}
+        current["CASH"] = 1.0
+        proposal = current.copy()
+        proposal.update(A00=equity_a, A01=equity_b)
+        proposal["CASH"] = 1.0 - equity_a - equity_b
+        gate.covariance_tickers = ("A00", "A01")
+        gate.covariance = np.array([[1.0, 0.9], [0.9, 1.0]])
+        self.assertGreater(
+            gate.risk.estimate_volatility(proposal, gate.covariance_tickers, gate.covariance),
+            mandate.max_volatility,
+        )
+        decision, repaired, _ = gate.decide(current, proposal, mandate)
+        self.assertNotEqual(decision, "APPROVE")
+        self.assertLessEqual(
+            gate.risk.estimate_volatility(repaired, gate.covariance_tickers, gate.covariance),
+            mandate.max_volatility + gate.tolerance,
+        )
+
     def test_optimizer_headroom_is_separate_from_hard_limits(self):
         rules = load_rules()
         rules["optimizer_headroom"] = {"single_issuer": 0.01, "sector": 0.02}
@@ -71,7 +98,8 @@ class TestCompliance(PortfolioTestSupport):
 
     def test_max_volatility_rule(self):
         mandate, weights, gate = self.portfolio()
-        gate.asset_volatility = {s: 1.0 for s in ASSETS if s != "CASH"}
+        gate.covariance_tickers = tuple(s for s in ASSETS if s != "CASH")
+        gate.covariance = np.eye(len(gate.covariance_tickers))
         self.assertIn("max_volatility", gate.violations(weights, mandate))
 
     def test_single_issuer_cap_rule(self):

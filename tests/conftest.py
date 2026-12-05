@@ -73,7 +73,15 @@ class GarbageOptimizer:
         self.rng = random.Random(seed)
 
     def propose(
-        self, mandate, current, instruments, expected, stressed, cash_need=0, asset_volatility=None
+        self,
+        mandate,
+        current,
+        instruments,
+        expected,
+        stressed,
+        cash_need=0,
+        covariance_tickers=(),
+        covariance=None,
     ):
         values = [self.rng.random() for _ in ASSETS]
         total = sum(values)
@@ -85,7 +93,15 @@ class ViolatingOptimizer:
         self.calls = 0
 
     def propose(
-        self, mandate, current, instruments, expected, stressed, cash_need=0, asset_volatility=None
+        self,
+        mandate,
+        current,
+        instruments,
+        expected,
+        stressed,
+        cash_need=0,
+        covariance_tickers=(),
+        covariance=None,
     ):
         self.calls += 1
         if self.calls > 1:
