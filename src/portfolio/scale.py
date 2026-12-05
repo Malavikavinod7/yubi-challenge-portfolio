@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import time
 
-from portfolio.__main__ import ROOT, load_rules, simulate
+from portfolio.config import ROOT, load_rules
+from portfolio.simulation import simulate
 from portfolio.verify import verify
 
 

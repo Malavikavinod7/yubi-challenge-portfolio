@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 
-from portfolio.__main__ import ROOT, load_rules, simulate
+from portfolio.config import ROOT, load_rules
+from portfolio.simulation import simulate
 from portfolio.scenarios import SCENARIOS
 from portfolio.verify import verify
 
