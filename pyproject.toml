@@ -1,0 +1,13 @@
+[project]
+name = "yubi-challenge-portfolio"
+version = "0.1.0"
+description = "Auditable multi-account portfolio simulation"
+requires-python = ">=3.11,<3.12"
+dependencies = []
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100

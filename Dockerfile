@@ -1,0 +1,5 @@
+FROM python:3.11.11-slim
+WORKDIR /app
+COPY . .
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTHONHASHSEED=0 PYTHONPATH=/app/src
+CMD ["python", "-m", "portfolio", "--days", "504", "--accounts", "50", "--prices", "data/sample/prices.csv", "--clients", "data/sample/clients.csv"]
