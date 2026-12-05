@@ -1,11 +1,14 @@
 import math
+from copy import deepcopy
 
 import numpy as np
 
 from conftest import PortfolioTestSupport
 from portfolio.agents.execution import ExecutionAgent
 from portfolio.agents.risk import RiskAgent
-from portfolio.ledger import performance_metrics
+from portfolio.ledger import performance_metrics, static_benchmark
+from portfolio.agents.profiler import ClientProfiler
+from portfolio.config import ASSETS
 
 
 class TestAccounting(PortfolioTestSupport):
@@ -45,3 +48,21 @@ class TestAccounting(PortfolioTestSupport):
             sum(withdrawn.values()), sum(holdings.values()) - holdings["CASH"] - 100_000
         )
         self.assertTrue(all(value >= 0 for value in withdrawn.values()))
+
+    def test_static_benchmark_rebalances_and_pays_execution_costs(self):
+        daily = {ticker: 100.0 for ticker in ASSETS[:-1]}
+        rows = [
+            {"CASH": 1.0, **daily},
+            {"CASH": 1.0, **{**daily, "A00": 110.0}},
+            {"CASH": 1.0, **{**daily, "A00": 115.0}},
+        ]
+        frequent = deepcopy(self.rules)
+        frequent["strategy"]["rebalance_interval_days"] = 1
+        infrequent = deepcopy(self.rules)
+        infrequent["strategy"]["rebalance_interval_days"] = len(rows) + 1
+        profiler = ClientProfiler(self.rules)
+        frequent_metrics = static_benchmark(3, rows, frequent, self.instruments, profiler)
+        infrequent_metrics = static_benchmark(3, rows, infrequent, self.instruments, profiler)
+
+        self.assertGreater(frequent_metrics["transaction_costs"], 0)
+        self.assertGreater(frequent_metrics["turnover"], infrequent_metrics["turnover"])

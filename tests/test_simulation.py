@@ -11,6 +11,9 @@ from portfolio.verify import verify
 
 
 class TestSimulation(PortfolioTestSupport):
+    def test_stress_derisk_is_disabled_by_default(self):
+        self.assertFalse(self.rules["strategy"]["stress_de_risk_enabled"])
+
     def test_analyst_has_no_lookahead(self):
         history = [{"A00": 100 + i, "A01": 200 + 2 * i, "CASH": 1} for i in range(50)]
         future = [{"A00": 100000, "A01": 0.01, "CASH": 1} for _ in range(15)]

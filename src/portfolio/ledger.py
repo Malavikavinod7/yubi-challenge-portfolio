@@ -4,6 +4,7 @@ import math
 import statistics
 from typing import Any
 
+from portfolio.agents.execution import ExecutionAgent
 from portfolio.agents.manager import PortfolioManager
 from portfolio.agents.profiler import ClientProfiler
 from portfolio.config import load_rules
@@ -71,24 +72,46 @@ def static_benchmark(
         mandate, {"CASH": calculation["cash_price"]}, instruments, {}, False
     )
     initial = calculation["benchmark_initial_nav"]
-    nav_path = [initial]
-    for prior, row in zip(prices, prices[1:]):
-        growth = sum(
-            weight * (row.get(ticker, 0.0) / prior[ticker] if prior.get(ticker, 0) > 0 else 0.0)
-            for ticker, weight in weights.items()
-        )
-        nav_path.append(nav_path[-1] * growth)
-        weights = (
-            {
-                ticker: weight
-                * (row.get(ticker, 0.0) / prior[ticker] if prior.get(ticker, 0) > 0 else 0.0)
-                / growth
-                for ticker, weight in weights.items()
-            }
-            if growth
-            else {"CASH": 1.0}
-        )
-    return performance_metrics(nav_path[1:], initial, prices, rules)
+    initial_cents = int(round(initial * calculation["minor_units_per_unit"]))
+    nav_cents = initial_cents
+    holdings = {"CASH": initial_cents}
+    execution = ExecutionAgent()
+    nav_path = []
+    contributions: dict[str, float] = {}
+    costs_total = turnover_total = 0
+    previous_prices = None
+    rebalance_days = rules["strategy"]["rebalance_interval_days"]
+    for day, row in enumerate(prices):
+        if previous_prices is not None:
+            marked = {}
+            for ticker, cents in holdings.items():
+                prior_price = previous_prices.get(ticker, 0.0)
+                price_factor = row.get(ticker, 0.0) / prior_price if prior_price > 0 else 0.0
+                marked[ticker] = int(round(cents * price_factor))
+                if ticker != "CASH" and ticker in instruments:
+                    asset_class = instruments[ticker].asset_class
+                    contributions[asset_class] = contributions.get(asset_class, 0.0) + (
+                        cents * (price_factor - 1) / calculation["minor_units_per_unit"]
+                    )
+            holdings = marked
+            nav_cents = sum(holdings.values())
+        if day % rebalance_days == 0:
+            current = {ticker: cents / nav_cents for ticker, cents in holdings.items()}
+            holdings, costs, turnover = execution.fill(
+                nav_cents, current, weights, row, instruments, rules
+            )
+            costs_total += costs
+            turnover_total += turnover
+            nav_cents = sum(holdings.values())
+        nav_path.append(nav_cents / calculation["minor_units_per_unit"])
+        previous_prices = row
+    metrics = performance_metrics(nav_path, initial, prices, rules)
+    metrics["turnover"] = turnover_total / calculation["minor_units_per_unit"]
+    metrics["transaction_costs"] = costs_total / calculation["minor_units_per_unit"]
+    metrics["return_contributions"] = {
+        asset_class: value for asset_class, value in contributions.items()
+    }
+    return metrics
 
 
 def avg(rows: list[dict[str, Any]], key: str) -> float:

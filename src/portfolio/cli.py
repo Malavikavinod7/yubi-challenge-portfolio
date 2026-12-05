@@ -30,6 +30,19 @@ def main() -> None:
     accounts = args.accounts if args.accounts is not None else defaults["accounts"]
     seed = args.seed if args.seed is not None else defaults["seed"]
     seeds = range(defaults["benchmark_seeds"]) if args.bench else [seed]
+    active_rules_path = args.rules
+    no_derisk_path = None
+    benchmark_directory = None
+    if args.bench:
+        benchmark_directory = tempfile.TemporaryDirectory()
+        active_rules = json.loads(json.dumps(rules))
+        active_rules["strategy"]["stress_de_risk_enabled"] = True
+        active_rules_path = Path(benchmark_directory.name) / "active.json"
+        active_rules_path.write_text(json.dumps(active_rules))
+        no_derisk_rules = json.loads(json.dumps(rules))
+        no_derisk_rules["strategy"]["stress_de_risk_enabled"] = False
+        no_derisk_path = Path(benchmark_directory.name) / "no_derisk.json"
+        no_derisk_path.write_text(json.dumps(no_derisk_rules))
     output = [
         simulate(
             days,
@@ -37,29 +50,24 @@ def main() -> None:
             s,
             args.prices,
             args.clients,
-            rules_path=args.rules,
+            rules_path=active_rules_path,
             scenario=args.scenario,
         )
         for s in seeds
     ]
     if args.bench:
-        no_derisk_rules = json.loads(json.dumps(rules))
-        no_derisk_rules["strategy"]["stress_de_risk_enabled"] = False
-        with tempfile.TemporaryDirectory() as directory:
-            no_derisk_path = Path(directory) / "rules.json"
-            no_derisk_path.write_text(json.dumps(no_derisk_rules))
-            no_derisk_output = [
-                simulate(
-                    days,
-                    accounts,
-                    seed,
-                    args.prices,
-                    args.clients,
-                    rules_path=no_derisk_path,
-                    scenario=args.scenario,
-                )
-                for seed in seeds
-            ]
+        no_derisk_output = [
+            simulate(
+                days,
+                accounts,
+                seed,
+                args.prices,
+                args.clients,
+                rules_path=no_derisk_path,
+                scenario=args.scenario,
+            )
+            for seed in seeds
+        ]
         seed_results = []
         for seed, active_result, no_derisk_result in zip(seeds, output, no_derisk_output):
             for tier in range(1, len(rules["max_volatility_by_tier"]) + 1):
@@ -71,8 +79,21 @@ def main() -> None:
                         "tier": tier,
                         "active_sharpe": active["sharpe"],
                         "benchmark_sharpe": active["benchmark"]["sharpe"],
+                        "active_max_drawdown": active["max_drawdown"],
+                        "benchmark_max_drawdown": active["benchmark"]["max_drawdown"],
+                        "no_derisk_max_drawdown": no_derisk["max_drawdown"],
                         "active_turnover": active["turnover"],
                         "active_costs": active["transaction_costs"],
+                        "benchmark_turnover": active["benchmark"]["turnover"],
+                        "benchmark_costs": active["benchmark"]["transaction_costs"],
+                        "active_equity_pnl": active["return_contributions"].get("Equity", 0.0),
+                        "active_bond_pnl": active["return_contributions"].get("Bond", 0.0),
+                        "static_equity_pnl": active["benchmark"]["return_contributions"].get(
+                            "Equity", 0.0
+                        ),
+                        "static_bond_pnl": active["benchmark"]["return_contributions"].get(
+                            "Bond", 0.0
+                        ),
                         "no_derisk_sharpe": no_derisk["sharpe"],
                         "no_derisk_turnover": no_derisk["turnover"],
                         "no_derisk_costs": no_derisk["transaction_costs"],
@@ -87,17 +108,51 @@ def main() -> None:
                 {
                     "seeds": list(seeds),
                     "per_seed_tier": seed_results,
-                    "mean_by_tier": {
+                    "statistics_by_tier": {
+                        tier: {
+                            strategy: {
+                                measure: {
+                                    "mean": statistics.fmean(row[key] for row in rows),
+                                    "std": statistics.stdev(row[key] for row in rows),
+                                }
+                                for measure, key in (
+                                    ("sharpe", f"{key_prefix}_sharpe"),
+                                    ("max_drawdown", f"{key_prefix}_max_drawdown"),
+                                )
+                            }
+                            for strategy, key_prefix in (
+                                ("active", "active"),
+                                ("static", "benchmark"),
+                                ("no_derisk", "no_derisk"),
+                            )
+                        }
+                        | {
+                            "mean_turnover_costs": {
+                                key: statistics.fmean(row[key] for row in rows)
+                                for key in (
+                                    "active_turnover",
+                                    "active_costs",
+                                    "benchmark_turnover",
+                                    "benchmark_costs",
+                                    "no_derisk_turnover",
+                                    "no_derisk_costs",
+                                )
+                            }
+                        }
+                        for tier, rows in tier_data.items()
+                    },
+                    "decomposition_by_tier": {
                         tier: {
                             key: statistics.fmean(row[key] for row in rows)
                             for key in (
-                                "active_sharpe",
-                                "benchmark_sharpe",
-                                "active_turnover",
+                                "active_equity_pnl",
+                                "active_bond_pnl",
                                 "active_costs",
-                                "no_derisk_sharpe",
-                                "no_derisk_turnover",
-                                "no_derisk_costs",
+                                "active_turnover",
+                                "static_equity_pnl",
+                                "static_bond_pnl",
+                                "benchmark_costs",
+                                "benchmark_turnover",
                             )
                         }
                         for tier, rows in tier_data.items()
@@ -106,6 +161,7 @@ def main() -> None:
                 indent=2,
             )
         )
+        benchmark_directory.cleanup()
     else:
         x = output[0]
         logging.info(

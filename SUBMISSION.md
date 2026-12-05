@@ -1,70 +1,56 @@
 # Problem 5 – Autonomous Portfolio Management System
 
-Candidate Name: [YOUR NAME]  
-Institution & Roll Identifier: [VIT | ROLL NUMBER]  
-GitHub Repository Link: [URL]  
-Target Commit Hash: [SHA]
+- Candidate Name: [NAME]
+- Roll Identifier: [ROLL]
+- GitHub Repository: [REPO URL]
+- Target Commit: [SHA]
 
 ## 1. Problem Definition
 
-Manage client accounts for 504 trading days within suitability and mandate limits.
+Manage client accounts over 504 trading days within mandate and suitability limits.
 
 ## 2. Solution Approach
 
-The loop marks accounts, applies ratings, scans breaches and rebalances. Compliance repairs invalid proposals; execution records cent positions and fees.
+The daily loop marks positions, applies rating events, scans passive breaches and rebalances. Compliance repairs proposals; execution records cent holdings, turnover and costs.
 
 ## 3. User Interface Design
 
-The HTML report shows tier performance, NAV paths and compliance events.
+The HTML report presents tier performance, NAV paths and compliance events.
 
 ## 4. System Architecture & Technical Approach
 
-Python 3.11 and NumPy 2.2.6. `MarketAnalyst` fits trailing Ledoit-Wolf covariance without look-ahead. `RiskAgent` calculates covariance volatility, 60-day CVaR(95), drawdown and defensive stress targets. `verify.py` independently estimates covariance and replays the ledger.
+Python 3.11 and NumPy 2.2.6. `MarketAnalyst` fits trailing Ledoit-Wolf covariance without look-ahead. `RiskAgent` calculates covariance-based portfolio volatility, historical CVaR(95) and current drawdown. It can propose a defensive target after three consecutive stress signals, but de-risking is disabled by default: across 20 seeds it reduced mean Sharpe in tiers 2–5 and did not improve mean drawdown. `verify.py` independently replays the ledger and recomputes covariance.
 
 ## 5. Invariants, Concurrency & Edge Conditions
 
-All active, unsuitable and uncured passive breach counts are zero. Passive breaches are scanned daily and cured within five days. Thirty-two tests pass; six stress scenarios passed independent replay. The simulation is sequential and omits scheduled client cash flows.
+Default run: 504 days, 50 accounts, seed 42, 8.13s. It had zero active breaches, unsuitable trades and uncured passive breaches; all 343 passive breaches were cured within one day. Counts by rule: max volatility 260, equity band 50, credit floor 25, liquidity buffer 8; issuer and sector 0. Rule counts may overlap. Independent replay verified 25,200 marks and 1,457 fills. Each of six stress scenarios passed replay with zero active, unsuitable and uncured breaches. All 34 tests passed. Simulation is sequential; scheduled client cash flows are omitted.
 
 ## 6. Empirical Benchmarks & Performance Metrics
 
-Seed 42, 504 days, 50 accounts; static benchmarks hold initial eligible allocations. Returns and volatility are annualized. Sharpe subtracts daily CASH returns; CASH is flat at 0%. Configured assumptions are 75% normal / 25% stressed regimes, annual log excess returns of 5% equity, 1% investment-grade bonds and 3% high-yield bonds; stress returns are -20%, -5% and -10%. Normal drift matches these probability-weighted targets. Assumptions are not strategy-fitted.
+Market calibration used generated prices for seeds 0–19, 504 days per seed, Windows, Python 3.11.18 and NumPy 2.2.6. Regimes are 75% normal / 25% stressed. Annual log excess-return targets are 5% equity, 1% investment-grade (including government) and 3% high-yield; stressed log returns are -20%, -5% and -10%. Normal drift makes the regime-weighted log drift equal each target. CASH is flat at 0% and is the Sharpe risk-free series. Prices apply `exp(mu + epsilon)` with mean-zero shocks and no half-variance correction. Implied annual arithmetic returns are 11.14% equity, 1.37% IG/government and 3.37% HY. Government and HY each have one ticker. Rating downgrades change eligibility only; default losses are not modeled.
 
-| Tier | Active return / vol / cap / Sharpe / max DD | Static benchmark return / vol / Sharpe / max DD |
-|---|---|---|
-| 1 | -0.93% / 3.48% / 6% / -0.25 / 7.05% | -0.80% / 5.66% / -0.11 / 10.95% |
-| 2 | 3.47% / 6.05% / 8% / 0.60 / 10.78% | 1.53% / 6.81% / 0.26 / 12.38% |
-| 3 | 7.02% / 8.46% / 11% / 0.84 / 13.52% | 3.67% / 10.25% / 0.40 / 17.53% |
-| 4 | 8.83% / 11.05% / 15% / 0.82 / 17.80% | 5.47% / 13.09% / 0.47 / 21.43% |
-| 5 | 9.47% / 13.90% / 22% / 0.72 / 22.30% | 5.98% / 13.88% / 0.49 / 22.46% |
+Across seeds 0–19, results average $100,000 accounts. Sharpe and max drawdown are mean ± sample SD; turnover and costs are per-account means. Static uses tier-eligible targets, rebalanced every 21 days with the same execution costs.
 
-With 90% volatility target and 2pp asset-class-band headroom, passive openings fell from 1,338 (max-volatility 900, equity-band 413, credit-floor 25) to 360 (288, 47, 25). All 360 cured within one day; uncured is 0. Turnover fell from $13.08m to $9.17m (-29.9%) and costs from $7,051 to $5,167 (-26.7%).
-
-Five-seed mean Sharpe (active / static / no de-risk): tier 1 0.114/-0.071/0.115; tier 2 0.126/-0.198/0.139; tier 3 0.150/-0.181/0.172; tier 4 0.147/-0.162/0.174; tier 5 0.023/-0.158/0.047. Static results invert too, showing two-year path noise. Tier 1 seed 42 trails static: per-account equity +$728, bonds -$2,500, costs $83. The positive $3,788 cash-drag measure means cash avoided losses. Sharpe treatment is correct.
-
-Stress de-risking lowers mean Sharpe in tiers 2–5 and raises costs. Regime switches require three consecutive signal days. Each seed cell lists active Sharpe / static Sharpe / per-account turnover ($000s) / costs ($):
-
-| Tier | Seed 0 | Seed 1 | Seed 2 | Seed 3 | Seed 4 |
-|---|---|---|---|---|---|
-| 1 | -0.048/-0.236/117/86 | -0.617/-0.874/99/72 | -0.089/-0.231/98/71 | 1.080/0.751/94/68 | 0.243/0.235/85/61 |
-| 2 | -0.165/-0.397/199/125 | -0.650/-1.014/203/122 | -0.120/-0.464/160/96 | 0.973/0.441/201/127 | 0.592/0.446/159/96 |
-| 3 | -0.154/-0.379/247/144 | -0.594/-0.927/231/123 | -0.089/-0.471/187/98 | 1.006/0.481/254/146 | 0.579/0.393/215/119 |
-| 4 | -0.100/-0.359/280/154 | -0.554/-0.867/227/105 | -0.150/-0.487/200/83 | 0.931/0.518/280/149 | 0.608/0.384/214/101 |
-| 5 | -0.249/-0.354/240/107 | -0.721/-0.854/252/95 | -0.329/-0.490/204/73 | 0.918/0.527/254/105 | 0.494/0.383/200/71 |
-
-Replay verified 25,200 marks and 2,015 fills; seed 42 simulation took 7.61 seconds.
+| Tier | Active Sharpe / max drawdown | Static Sharpe / max drawdown | No de-risk Sharpe / max drawdown | Active turnover / costs | Static turnover / costs |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 0.31 ± 0.65 / 5.4% ± 2.1% | 0.28 ± 0.66 / 8.4% ± 3.4% | 0.31 ± 0.65 / 5.4% ± 2.1% | $101.1k / $73.72 | $46.3k / $28.42 |
+| 2 | 0.47 ± 0.70 / 8.8% ± 4.1% | 0.30 ± 0.70 / 9.7% ± 4.4% | 0.49 ± 0.71 / 8.8% ± 4.1% | $181.4k / $110.81 | $52.3k / $27.25 |
+| 3 | 0.52 ± 0.71 / 11.9% ± 5.3% | 0.35 ± 0.69 / 13.8% ± 5.9% | 0.54 ± 0.71 / 11.8% ± 5.4% | $225.6k / $125.54 | $66.0k / $22.53 |
+| 4 | 0.52 ± 0.68 / 15.1% ± 6.2% | 0.38 ± 0.69 / 17.3% ± 7.1% | 0.53 ± 0.67 / 14.9% ± 6.2% | $255.6k / $130.76 | $76.6k / $17.10 |
+| 5 | 0.46 ± 0.69 / 19.4% ± 8.0% | 0.38 ± 0.69 / 18.3% ± 7.4% | 0.47 ± 0.71 / 19.3% ± 8.1% | $230.8k / $93.72 | $79.2k / $15.89 |
 
 ## 7. Trade-Off Analysis & Scalability Limits
 
-Windows timings for 504 days, seed 42; end-to-end includes independent replay:
+Windows, seed 42, 504 days; end-to-end includes independent replay:
 
 | Accounts | Simulation | Simulation + verifier |
 |---:|---:|---:|
-| 50 | 8.44s | 13.44s |
-| 200 | 51.22s | 98.01s |
-| 500 | 123.04s | 181.06s |
+| 50 | 7.82s | 13.20s |
+| 200 | 32.33s | 53.58s |
+| 500 | 74.42s | 127.56s |
 
-Runtime grows with account-day records; replay adds material time at scale.
+At 10× accounts, simulation takes 9.5× longer; replay adds 53.14s at 500. Daily per-account valuation and compliance loops dominate; replay independently processes each account-day. Future work could batch those loops and stream verifier state without sharing rule code.
 
 ## 8. AI Assistance Audit Log
 
-See `notes/ai_audit.md` for measured rejection causes and fixes. Hypothesis 6.170.28 and its transitive dependency are pinned in `uv.lock`.
+Codex and Claude assisted implementation and review. Diagonal-only covariance understated volatility; the original `correlation_one` changed price paths without asserting higher measured volatility. Return and Sharpe now include initial execution costs and use daily excess returns. The static benchmark changed from fee-free buy-and-hold to scheduled rebalancing with the same costs. Tests and independent replay validated the fixes; see `notes/ai_audit.md`.
