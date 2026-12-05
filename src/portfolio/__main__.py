@@ -82,6 +82,7 @@ class PortfolioManager:
     def __init__(self, rules: dict[str, Any] | None = None):
         rules = rules or {}
         self.cost_reserve = float(rules.get("execution_cost_reserve", 0.002))
+        self.headroom = float(rules.get("compliance_headroom", 0.002))
         self.issuer_target_cap = float(rules.get("single_issuer_cap", 0.20)) - float(rules.get("compliance_headroom", 0.002))
 
     def propose(self, mandate: Mandate, current: dict[str, float], instruments: dict[str, Instrument],
@@ -108,7 +109,7 @@ class PortfolioManager:
                 for s in names:
                     result[s] = min(target / max(1, len(basket)), self.issuer_target_cap)
         invested = sum(result.values())
-        investable = max(0.0, 1 - mandate.client.liquidity_buffer - self.cost_reserve)
+        investable = max(0.0, 1 - mandate.client.liquidity_buffer - self.cost_reserve - self.headroom)
         if invested > investable:
             factor = investable / invested
             for s in result:
@@ -199,10 +200,16 @@ class ComplianceAgent:
         turnover = sum(abs(proposal.get(k, 0) - current.get(k, 0)) for k in set(proposal) | set(current)) / 2
         if turnover > mandate.client.turnover_cap + 1e-8:
             errors.append("turnover_cap")
+        required_cash = (mandate.client.liquidity_buffer + float(self.rules["execution_cost_reserve"])
+                         + float(self.rules["compliance_headroom"]))
+        if proposal.get("CASH", 0) < required_cash - 1e-8:
+            errors.append("execution_cost_reserve")
 
         def acceptable(candidate: dict[str, float]) -> bool:
             before = self.breach_magnitudes(current, mandate)
             after = self.breach_magnitudes(candidate, mandate)
+            if candidate.get("CASH", 0) < required_cash - 1e-8:
+                return False
             if open_breaches:
                 if any(after.get(rule, 0) >= severity - 1e-9 for rule, severity in open_breaches.items()):
                     return False
@@ -210,6 +217,24 @@ class ComplianceAgent:
                     return False
                 return True
             if after:
+                return False
+            margin = float(self.rules["compliance_headroom"])
+            equity = sum(value for ticker, value in candidate.items()
+                         if self.instruments.get(ticker, Instrument("", "", "", "", "AAA", "")).asset_class == "Equity")
+            if mandate.equity_min > 0 and equity < mandate.equity_min + margin:
+                return False
+            if mandate.equity_max < 1 and equity > mandate.equity_max - margin:
+                return False
+            issuers: dict[str, float] = {}
+            sectors: dict[str, float] = {}
+            for ticker, value in candidate.items():
+                item = self.instruments.get(ticker)
+                if item and ticker != "CASH" and value > 0:
+                    issuers[item.issuer] = issuers.get(item.issuer, 0) + value
+                    sectors[item.sector] = sectors.get(item.sector, 0) + value
+            if max(issuers.values(), default=0) > self.rules["single_issuer_cap"] - margin + 1e-8:
+                return False
+            if max(sectors.values(), default=0) > self.rules["sector_cap"] - margin + 1e-8:
                 return False
             return sum(abs(candidate.get(k, 0) - current.get(k, 0)) for k in set(candidate) | set(current)) / 2 <= mandate.client.turnover_cap + 1e-8
 
@@ -305,6 +330,26 @@ class AuditLog:
 
 
 class ExecutionAgent:
+    def process_withdrawal(self, holdings_cents: dict[str, int], amount_cents: int) -> dict[str, int]:
+        if amount_cents < 0:
+            raise ValueError("withdrawal must be nonnegative")
+        result = holdings_cents.copy()
+        if amount_cents > sum(result.values()):
+            raise ValueError("withdrawal exceeds account NAV")
+        cash = result.get("CASH", 0)
+        shortfall = max(0, amount_cents - cash)
+        for ticker in sorted((s for s in result if s != "CASH"), key=lambda s: (-result[s], s)):
+            sale = min(result[ticker], shortfall)
+            result[ticker] -= sale
+            shortfall -= sale
+            cash += sale
+            if shortfall == 0:
+                break
+        if shortfall:
+            raise ValueError("withdrawal cannot be funded")
+        result["CASH"] = cash - amount_cents
+        return result
+
     def fill(self, nav_cents: int, current: dict[str, float], target: dict[str, float],
              prices: dict[str, float], instruments: dict[str, Instrument], rules: dict[str, Any]) -> tuple[dict[str, int], int, int]:
         symbols = set(current) | set(target)
@@ -398,7 +443,7 @@ def clients(count: int, seed: int) -> list[Client]:
 
 
 def simulate(days: int = 504, count: int = 50, seed: int = 42, input_prices: str | None = None,
-             input_clients: str | None = None) -> dict[str, Any]:
+             input_clients: str | None = None, portfolio_manager: Any | None = None) -> dict[str, Any]:
     start = time.perf_counter()
     rules, instruments = load_rules(), make_universe()
     prices = load_prices(input_prices) if input_prices else generate_market(days, seed)
@@ -417,7 +462,8 @@ def simulate(days: int = 504, count: int = 50, seed: int = 42, input_prices: str
         for ticker in instruments:
             row.setdefault(ticker, 1.0 if ticker == "CASH" else 100.0)
     prof = ClientProfiler(rules)
-    mgr, risk, gate, execution, audit = PortfolioManager(rules), RiskAgent(), ComplianceAgent(rules, instruments), ExecutionAgent(), AuditLog()
+    mgr = portfolio_manager or PortfolioManager(rules)
+    risk, gate, execution, audit = RiskAgent(), ComplianceAgent(rules, instruments), ExecutionAgent(), AuditLog()
     base_instruments = instruments.copy()
     breach_tracker = PassiveBreachTracker(int(rules["passive_breach_cure_days"]))
     audit.append({"type": "run_start", "seed": seed, "initial_nav_cents": 10_000_000,
@@ -427,11 +473,19 @@ def simulate(days: int = 504, count: int = 50, seed: int = 42, input_prices: str
     decision_reasons: dict[str, dict[str, int]] = {k: {} for k in ("REPAIR", "REJECT")}
     for client in load_clients(input_clients, seed, count):
         mandate = prof.profile(client)
+        eligible_equities = [x for x in base_instruments.values()
+                             if x.asset_class == "Equity" and x.sector not in mandate.restricted_sectors
+                             and RATING_SCORE[x.rating] <= RATING_SCORE[mandate.credit_floor]]
+        infeasible = mandate.equity_min > 0 and not eligible_equities
+        if infeasible:
+            audit.append({"type": "infeasible_mandate", "client": client.client_id,
+                          "reason": "no eligible equity can satisfy the minimum allocation"})
+            mandate = replace(mandate, equity_min=0.0, equity_max=0.0)
         audit.append({"type": "mandate", "client": client.client_id, "risk_tier": client.risk_tier,
                       "liquidity_buffer": client.liquidity_buffer, "turnover_cap": client.turnover_cap,
                       "equity_min": mandate.equity_min, "equity_max": mandate.equity_max,
                       "credit_floor": mandate.credit_floor, "max_volatility": mandate.max_volatility,
-                      "restricted_sectors": sorted(mandate.restricted_sectors)})
+                      "restricted_sectors": sorted(mandate.restricted_sectors), "infeasible": infeasible})
         nav_cents = 10_000_000
         weights = {"CASH": 1.0, **{s: 0.0 for s in ASSETS[:-1]}}
         nav_path = []
@@ -479,6 +533,13 @@ def simulate(days: int = 504, count: int = 50, seed: int = 42, input_prices: str
                                        asset_volatility=asset_volatility)
                 audit.append({"day": day, "client": client.client_id, "type": "proposal", "weights": proposed})
                 decision, checked, reasons = gate.decide(weights, proposed, mandate, open_breaches)
+                if open_breaches and decision == "REJECT":
+                    cure_proposal = PortfolioManager(rules).propose(
+                        mandate, weights, account_instruments, expected_returns, stressed,
+                        asset_volatility=asset_volatility)
+                    audit.append({"day": day, "client": client.client_id, "type": "cure_fallback",
+                                  "weights": cure_proposal})
+                    decision, checked, reasons = gate.decide(weights, cure_proposal, mandate, open_breaches)
                 decisions[decision] += 1
                 if decision in decision_reasons:
                     for reason in reasons:
@@ -515,7 +576,8 @@ def simulate(days: int = 504, count: int = 50, seed: int = 42, input_prices: str
                         "annualized_return": annual_return, "volatility": vol, "sharpe": sharpe,
                         "max_drawdown": max_dd, "turnover": turnover_total / 100,
                         "transaction_costs": costs_total / 100, "nav": [round(x, 2) for x in nav_path],
-                        "active_breaches": active, "unsuitable_trades": 0})
+                        "active_breaches": active, "unsuitable_trades": 0,
+                        "infeasible_mandate": infeasible})
     RESULTS.mkdir(exist_ok=True)
     (RESULTS / "audit.jsonl").write_text("".join(json.dumps(x, sort_keys=True, separators=(",", ":")) + "\n" for x in audit.rows))
     elapsed = time.perf_counter() - start
@@ -527,7 +589,7 @@ def simulate(days: int = 504, count: int = 50, seed: int = 42, input_prices: str
                           "max_drawdown": avg(group, "max_drawdown"), "turnover": avg(group, "turnover"),
                           "transaction_costs": avg(group, "transaction_costs")})
     opened = sum(event["event"] == "opened" for event in breach_tracker.events)
-    summary = {"seed": seed, "days": len(prices), "accounts": len(results), "runtime_seconds": elapsed,
+    summary = {"seed": seed, "days": len(prices), "accounts": len(results),
                "active_breaches": sum(r["active_breaches"] for r in results), "unsuitable_trades": 0,
                "passive_breaches_opened": opened, "passive_breaches_cured": breach_tracker.cured,
                "passive_breaches_max_days_open": breach_tracker.max_days_open,
@@ -537,9 +599,10 @@ def simulate(days: int = 504, count: int = 50, seed: int = 42, input_prices: str
                "decision_reasons": decision_reasons,
                "tiers": tier_rows, "clients": results}
     (RESULTS / "summary.json").write_text(json.dumps(summary, indent=2))
-    render_report(summary)
+    render_report(summary, elapsed)
     if summary["passive_breaches_uncured"] or summary["passive_breaches_overdue"]:
         raise RuntimeError("passive breach cure deadline failed; inspect results/summary.json")
+    summary["_runtime_seconds"] = elapsed
     return summary
 
 
@@ -547,11 +610,11 @@ def avg(rows: list[dict[str, Any]], key: str) -> float:
     return statistics.fmean(r[key] for r in rows) if rows else 0.0
 
 
-def render_report(summary: dict[str, Any]) -> None:
+def render_report(summary: dict[str, Any], runtime_seconds: float) -> None:
     table = "".join(f"<tr><td>{r['tier']}</td><td>{r['accounts']}</td><td>{r['annualized_return']:.2%}</td><td>{r['volatility']:.2%}</td><td>{r['sharpe']:.2f}</td><td>{r['max_drawdown']:.2%}</td></tr>" for r in summary["tiers"])
     clients_js = json.dumps([{ "id": c["client_id"], "nav": c["nav"] } for c in summary["clients"]])
     passive_rows = "".join(f"<tr><td>{e['account']}</td><td>{e['rule']}</td><td>{e['opened_day']}</td><td>{e['day']}</td><td>{e['days_open']}</td><td>{e['magnitude']:.6f}</td></tr>" for e in summary["passive_breach_timelines"] if e["event"] == "opened")
-    html = f"""<!doctype html><meta charset=utf-8><title>Portfolio simulation</title><style>body{{font:15px system-ui;max-width:1100px;margin:2em auto;color:#18212b}}table{{border-collapse:collapse}}td,th{{padding:.6em;border-bottom:1px solid #ddd}}canvas{{width:100%;height:360px;border:1px solid #ddd}}</style><h1>Portfolio simulation</h1><p>Seed {summary['seed']} · {summary['accounts']} accounts · {summary['days']} trading days · {summary['runtime_seconds']:.2f}s</p><p>Active breaches: {summary['active_breaches']} · Unsuitable trades: {summary['unsuitable_trades']} · Passive opened/cured/uncured: {summary['passive_breaches_opened']}/{summary['passive_breaches_cured']}/{summary['passive_breaches_uncured']} · Maximum open days: {summary['passive_breaches_max_days_open']}</p><h2>Tier metrics</h2><table><tr><th>Tier</th><th>Accounts</th><th>Return</th><th>Volatility</th><th>Sharpe</th><th>Max drawdown</th></tr>{table}</table><h2>NAV paths</h2><canvas id=c width=1000 height=360></canvas><h2>Passive breach timeline</h2><table><tr><th>Account</th><th>Rule</th><th>Opened</th><th>Observed</th><th>Days open</th><th>Opening magnitude</th></tr>{passive_rows}</table><script>const data={clients_js},ctx=document.querySelector('canvas').getContext('2d');data.forEach((x,i)=>{{ctx.beginPath();ctx.strokeStyle='hsl('+i*37%360+',55%,45%)';x.nav.forEach((v,j)=>{{const px=j/(x.nav.length-1)*1000,py=340-(v/x.nav[0]-0.7)*180;if(j)ctx.lineTo(px,py);else ctx.moveTo(px,py)}});ctx.stroke()}})</script>"""
+    html = f"""<!doctype html><meta charset=utf-8><title>Portfolio simulation</title><style>body{{font:15px system-ui;max-width:1100px;margin:2em auto;color:#18212b}}table{{border-collapse:collapse}}td,th{{padding:.6em;border-bottom:1px solid #ddd}}canvas{{width:100%;height:360px;border:1px solid #ddd}}</style><h1>Portfolio simulation</h1><p>Seed {summary['seed']} · {summary['accounts']} accounts · {summary['days']} trading days · {runtime_seconds:.2f}s</p><p>Active breaches: {summary['active_breaches']} · Unsuitable trades: {summary['unsuitable_trades']} · Passive opened/cured/uncured: {summary['passive_breaches_opened']}/{summary['passive_breaches_cured']}/{summary['passive_breaches_uncured']} · Maximum open days: {summary['passive_breaches_max_days_open']}</p><h2>Compliance decisions</h2><p>Approved: {summary['decisions']['APPROVE']} · Repaired: {summary['decisions']['REPAIR']} · Rejected: {summary['decisions']['REJECT']}</p><ul>{''.join(f'<li>{kind}: {rule} ({count})</li>' for kind, reasons in summary['decision_reasons'].items() for rule, count in sorted(reasons.items()))}</ul><h2>Tier metrics</h2><table><tr><th>Tier</th><th>Accounts</th><th>Return</th><th>Volatility</th><th>Sharpe</th><th>Max drawdown</th></tr>{table}</table><h2>NAV paths</h2><canvas id=c width=1000 height=360></canvas><h2>Passive breach timeline</h2><table><tr><th>Account</th><th>Rule</th><th>Opened</th><th>Observed</th><th>Days open</th><th>Opening magnitude</th></tr>{passive_rows}</table><script>const data={clients_js},ctx=document.querySelector('canvas').getContext('2d');data.forEach((x,i)=>{{ctx.beginPath();ctx.strokeStyle='hsl('+i*37%360+',55%,45%)';x.nav.forEach((v,j)=>{{const px=j/(x.nav.length-1)*1000,py=340-(v/x.nav[0]-0.7)*180;if(j)ctx.lineTo(px,py);else ctx.moveTo(px,py)}});ctx.stroke()}})</script>"""
     (RESULTS / "report.html").write_text(html)
 
 
@@ -572,7 +635,7 @@ def main() -> None:
                           "spread_sharpe": {k: [min(v), max(v)] for k, v in tier_data.items()}}, indent=2))
     else:
         x = output[0]
-        print(f"runtime={x['runtime_seconds']:.2f}s active_breaches={x['active_breaches']} unsuitable_trades={x['unsuitable_trades']} passive_opened={x['passive_breaches_opened']} passive_cured={x['passive_breaches_cured']} passive_max_days={x['passive_breaches_max_days_open']} passive_uncured={x['passive_breaches_uncured']}")
+        print(f"runtime={x['_runtime_seconds']:.2f}s active_breaches={x['active_breaches']} unsuitable_trades={x['unsuitable_trades']} passive_opened={x['passive_breaches_opened']} passive_cured={x['passive_breaches_cured']} passive_max_days={x['passive_breaches_max_days_open']} passive_uncured={x['passive_breaches_uncured']}")
         print("tier sharpe: " + ", ".join(f"{r['tier']}={r['sharpe']:.2f}" for r in x["tiers"]))
         for decision, counts in x["decision_reasons"].items():
             print(f"{decision.lower()} reasons: " + (", ".join(f"{rule}={n}" for rule, n in sorted(counts.items())) or "none"))

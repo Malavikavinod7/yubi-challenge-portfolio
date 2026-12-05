@@ -15,7 +15,7 @@ make run
 make bench
 ```
 
-Outputs are written to `results/summary.json`, `results/report.html` and `results/audit.jsonl`. `make test` runs the invariant and adversarial tests locally. The container uses Python 3.11 and only the standard library, so runtime has no package downloads.
+Outputs are written to `results/summary.json`, `results/report.html` and `results/audit.jsonl`. `make test` uses the pinned Hypothesis test group in `uv.lock`. The trading container uses Python 3.11 and the standard library, so runtime has no package downloads.
 
 The container runs `portfolio.verify` after the simulation. The independent replay checks the audit hash chain, daily NAV marks, cent accounting, turnover and compliance rules, then compares final positions against the summary. It exits nonzero if it finds an active, unsuitable or uncured passive breach.
 

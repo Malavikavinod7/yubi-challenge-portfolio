@@ -5,6 +5,9 @@ description = "Auditable multi-account portfolio simulation"
 requires-python = ">=3.11,<3.12"
 dependencies = []
 
+[dependency-groups]
+test = ["hypothesis==6.170.28"]
+
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
