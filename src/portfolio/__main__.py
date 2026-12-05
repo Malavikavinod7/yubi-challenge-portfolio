@@ -401,8 +401,9 @@ def make_universe() -> dict[str, Instrument]:
     return out
 
 
-def load_rules() -> dict[str, Any]:
-    return json.loads((ROOT / "config" / "rules.yaml").read_text())
+def load_rules(path: str | Path | None = None) -> dict[str, Any]:
+    rules_path = Path(path) if path else ROOT / "config" / "rules.yaml"
+    return json.loads(rules_path.read_text())
 
 
 def generate_market(days: int, seed: int) -> list[dict[str, float]]:
@@ -495,9 +496,10 @@ def static_benchmark(tier: int, prices: list[dict[str, float]], rules: dict[str,
 
 
 def simulate(days: int = 504, count: int = 50, seed: int = 42, input_prices: str | None = None,
-             input_clients: str | None = None, portfolio_manager: Any | None = None) -> dict[str, Any]:
+             input_clients: str | None = None, portfolio_manager: Any | None = None,
+             rules_path: str | Path | None = None, scenario: str | None = None) -> dict[str, Any]:
     start = time.perf_counter()
-    rules, instruments = load_rules(), make_universe()
+    rules, instruments = load_rules(rules_path), make_universe()
     prices = load_prices(input_prices) if input_prices else generate_market(days, seed)
     if not prices:
         raise ValueError("price series must contain at least one day")
@@ -692,15 +694,23 @@ def render_report(summary: dict[str, Any], runtime_seconds: float) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--days", type=int, default=504)
-    parser.add_argument("--accounts", type=int, default=50)
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--days", type=int)
+    parser.add_argument("--accounts", type=int)
+    parser.add_argument("--seed", type=int)
+    parser.add_argument("--rules", default="config/rules.yaml")
     parser.add_argument("--prices")
     parser.add_argument("--clients")
+    parser.add_argument("--scenario")
     parser.add_argument("--bench", action="store_true")
     args = parser.parse_args()
-    seeds = range(5) if args.bench else [args.seed]
-    output = [simulate(args.days, args.accounts, s, args.prices, args.clients) for s in seeds]
+    rules = load_rules(args.rules)
+    defaults = rules["run_defaults"]
+    days = args.days if args.days is not None else defaults["days"]
+    accounts = args.accounts if args.accounts is not None else defaults["accounts"]
+    seed = args.seed if args.seed is not None else defaults["seed"]
+    seeds = range(defaults["benchmark_seeds"]) if args.bench else [seed]
+    output = [simulate(days, accounts, s, args.prices, args.clients, rules_path=args.rules,
+                       scenario=args.scenario) for s in seeds]
     if args.bench:
         tier_data = {t: [next(x for x in r["tiers"] if x["tier"] == t)["sharpe"] for r in output] for t in range(1, 6)}
         print(json.dumps({"seeds": list(seeds), "mean_sharpe": {k: statistics.fmean(v) for k, v in tier_data.items()},
