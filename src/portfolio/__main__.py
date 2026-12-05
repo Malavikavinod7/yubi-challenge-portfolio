@@ -90,6 +90,11 @@ class PortfolioManager:
         equity_target = (mandate.equity_min + 0.4 * (mandate.equity_max - mandate.equity_min)
                          if stressed else (mandate.equity_min + mandate.equity_max) / 2)
         defensive = max(0.0, 1.0 - equity_target - mandate.client.liquidity_buffer)
+        if sum(v for s, v in current.items() if s != "CASH") <= 1e-8:
+            initial_budget = min(1 - mandate.client.liquidity_buffer - self.cost_reserve,
+                                mandate.client.turnover_cap)
+            equity_target = min(max(equity_target, mandate.equity_min), initial_budget)
+            defensive = max(0.0, initial_budget - equity_target)
         allowed = [s for s, x in instruments.items() if s != "CASH" and x.sector not in mandate.restricted_sectors and
                    RATING_SCORE.get(x.rating, 99) <= RATING_SCORE[mandate.credit_floor]]
         equities = [s for s in allowed if instruments[s].asset_class == "Equity"]
@@ -196,6 +201,19 @@ class ComplianceAgent:
 
         if acceptable(proposal):
             return ("REPAIR" if errors else "APPROVE"), proposal, sorted(set(errors))
+        if not open_breaches and acceptable(current):
+            low, high = 0.0, 1.0
+            best = current.copy()
+            for _ in range(40):
+                alpha = (low + high) / 2
+                candidate = {k: current.get(k, 0) + alpha * (proposal.get(k, 0) - current.get(k, 0))
+                             for k in set(current) | set(proposal)}
+                if acceptable(candidate):
+                    best, low = candidate, alpha
+                else:
+                    high = alpha
+            if low > 1e-9:
+                return "REPAIR", best, sorted(set(errors))
         best = current.copy()
         best_alpha = 0.0
         for step in range(1, 101):
@@ -390,6 +408,7 @@ def simulate(days: int = 504, count: int = 50, seed: int = 42, input_prices: str
     breach_tracker = PassiveBreachTracker(int(rules["passive_breach_cure_days"]))
     results = []
     decisions: dict[str, int] = {k: 0 for k in ("APPROVE", "REPAIR", "REJECT")}
+    decision_reasons: dict[str, dict[str, int]] = {k: {} for k in ("REPAIR", "REJECT")}
     for client in load_clients(input_clients, seed, count):
         mandate = prof.profile(client)
         nav_cents = 10_000_000
@@ -437,6 +456,9 @@ def simulate(days: int = 504, count: int = 50, seed: int = 42, input_prices: str
                 audit.append({"day": day, "client": client.client_id, "type": "proposal", "weights": proposed})
                 decision, checked, reasons = gate.decide(weights, proposed, mandate, open_breaches)
                 decisions[decision] += 1
+                if decision in decision_reasons:
+                    for reason in reasons:
+                        decision_reasons[decision][reason] = decision_reasons[decision].get(reason, 0) + 1
                 if decision != "REJECT":
                     holdings, costs, turn = execution.fill(nav_cents, weights, checked, row, account_instruments, rules)
                     costs_total += costs
@@ -483,9 +505,12 @@ def simulate(days: int = 504, count: int = 50, seed: int = 42, input_prices: str
                "passive_breaches_uncured": breach_tracker.uncured,
                "passive_breaches_overdue": breach_tracker.overdue,
                "passive_breach_timelines": breach_tracker.events, "decisions": decisions,
+               "decision_reasons": decision_reasons,
                "tiers": tier_rows, "clients": results}
     (RESULTS / "summary.json").write_text(json.dumps(summary, indent=2))
     render_report(summary)
+    if summary["passive_breaches_uncured"] or summary["passive_breaches_overdue"]:
+        raise RuntimeError("passive breach cure deadline failed; inspect results/summary.json")
     return summary
 
 
@@ -520,6 +545,8 @@ def main() -> None:
         x = output[0]
         print(f"runtime={x['runtime_seconds']:.2f}s active_breaches={x['active_breaches']} unsuitable_trades={x['unsuitable_trades']} passive_opened={x['passive_breaches_opened']} passive_cured={x['passive_breaches_cured']} passive_max_days={x['passive_breaches_max_days_open']} passive_uncured={x['passive_breaches_uncured']}")
         print("tier sharpe: " + ", ".join(f"{r['tier']}={r['sharpe']:.2f}" for r in x["tiers"]))
+        for decision, counts in x["decision_reasons"].items():
+            print(f"{decision.lower()} reasons: " + (", ".join(f"{rule}={n}" for rule, n in sorted(counts.items())) or "none"))
 
 
 if __name__ == "__main__":
