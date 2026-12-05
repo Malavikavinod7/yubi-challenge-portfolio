@@ -9,7 +9,7 @@ import os
 import random
 import statistics
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -80,9 +80,15 @@ class MarketAnalyst:
 
 
 class PortfolioManager:
+    def __init__(self, rules: dict[str, Any] | None = None):
+        rules = rules or {}
+        self.cost_reserve = float(rules.get("execution_cost_reserve", 0.002))
+        self.issuer_target_cap = float(rules.get("single_issuer_cap", 0.20)) - float(rules.get("compliance_headroom", 0.002))
+
     def propose(self, mandate: Mandate, current: dict[str, float], instruments: dict[str, Instrument],
                 expected: dict[str, float], stressed: bool, cash_need: float = 0) -> dict[str, float]:
-        equity_target = mandate.equity_min if stressed else (mandate.equity_min + mandate.equity_max) / 2
+        equity_target = (mandate.equity_min + 0.4 * (mandate.equity_max - mandate.equity_min)
+                         if stressed else (mandate.equity_min + mandate.equity_max) / 2)
         defensive = max(0.0, 1.0 - equity_target - mandate.client.liquidity_buffer)
         allowed = [s for s, x in instruments.items() if s != "CASH" and x.sector not in mandate.restricted_sectors and
                    RATING_SCORE.get(x.rating, 99) <= RATING_SCORE[mandate.credit_floor]]
@@ -95,8 +101,15 @@ class PortfolioManager:
                 sectors.setdefault(instruments[s].sector, []).append(s)
             for names in sectors.values():
                 for s in names:
-                    result[s] = min(target / max(1, len(basket)), 0.20)
-        result["CASH"] = max(mandate.client.liquidity_buffer + cash_need, 1 - sum(result.values()))
+                    result[s] = min(target / max(1, len(basket)), self.issuer_target_cap)
+        invested = sum(result.values())
+        investable = max(0.0, 1 - mandate.client.liquidity_buffer - self.cost_reserve)
+        if invested > investable:
+            factor = investable / invested
+            for s in result:
+                if s != "CASH":
+                    result[s] *= factor
+        result["CASH"] = 1 - sum(result[s] for s in result if s != "CASH")
         total = sum(result.values())
         return result
 
@@ -118,17 +131,22 @@ class ComplianceAgent:
     def __init__(self, rules: dict[str, Any], instruments: dict[str, Instrument]):
         self.rules, self.instruments = rules, instruments
 
-    def violations(self, weights: dict[str, float], mandate: Mandate) -> list[str]:
-        errors: list[str] = []
-        if any(v < -1e-10 for v in weights.values()) or abs(sum(weights.values()) - 1) > 1e-6:
-            errors.append("long_only_or_fully_invested")
-        if weights.get("CASH", 0) + 1e-8 < mandate.client.liquidity_buffer:
-            errors.append("liquidity_buffer")
+    def breach_magnitudes(self, weights: dict[str, float], mandate: Mandate) -> dict[str, float]:
+        magnitudes: dict[str, float] = {}
+        shortfall = max((max(0.0, -v) for v in weights.values()), default=0.0)
+        funding_error = abs(sum(weights.values()) - 1)
+        if shortfall > 1e-8 or funding_error > 1e-8:
+            magnitudes["long_only_or_fully_invested"] = max(shortfall, funding_error)
+        if weights.get("CASH", 0) < mandate.client.liquidity_buffer - 1e-8:
+            magnitudes["liquidity_buffer"] = mandate.client.liquidity_buffer - weights.get("CASH", 0)
         eq = sum(v for s, v in weights.items() if self.instruments.get(s, Instrument("", "", "", "", "AAA", "")).asset_class == "Equity")
-        if not mandate.equity_min - 1e-8 <= eq <= mandate.equity_max + 1e-8:
-            errors.append("equity_band")
+        eq_gap = max(mandate.equity_min - eq, eq - mandate.equity_max, 0.0)
+        if eq_gap > 1e-8:
+            magnitudes["equity_band"] = eq_gap
         issuer: dict[str, float] = {}
         sector: dict[str, float] = {}
+        restricted = 0.0
+        below_credit_floor = 0.0
         for s, w in weights.items():
             x = self.instruments.get(s)
             if x is None or s == "CASH" or w <= 0:
@@ -136,33 +154,100 @@ class ComplianceAgent:
             issuer[x.issuer] = issuer.get(x.issuer, 0) + w
             sector[x.sector] = sector.get(x.sector, 0) + w
             if x.sector in mandate.restricted_sectors:
-                errors.append("restricted_sector")
+                restricted += w
             if RATING_SCORE[x.rating] > RATING_SCORE[mandate.credit_floor]:
-                errors.append("credit_floor")
-        if max(issuer.values(), default=0) > self.rules["single_issuer_cap"] + 1e-8:
-            errors.append("single_issuer_cap")
-        if max(sector.values(), default=0) > self.rules["sector_cap"] + 1e-8:
-            errors.append("sector_cap")
-        return sorted(set(errors))
+                below_credit_floor += w
+        issuer_gap = max(issuer.values(), default=0) - self.rules["single_issuer_cap"]
+        sector_gap = max(sector.values(), default=0) - self.rules["sector_cap"]
+        if issuer_gap > 1e-8:
+            magnitudes["single_issuer_cap"] = issuer_gap
+        if sector_gap > 1e-8:
+            magnitudes["sector_cap"] = sector_gap
+        if restricted > 1e-8:
+            magnitudes["restricted_sector"] = restricted
+        if below_credit_floor > 1e-8:
+            magnitudes["credit_floor"] = below_credit_floor
+        return magnitudes
 
-    def decide(self, current: dict[str, float], proposal: dict[str, float], mandate: Mandate) -> tuple[str, dict[str, float], list[str]]:
+    def violations(self, weights: dict[str, float], mandate: Mandate) -> list[str]:
+        return sorted(self.breach_magnitudes(weights, mandate))
+
+    def decide(self, current: dict[str, float], proposal: dict[str, float], mandate: Mandate,
+               open_breaches: dict[str, float] | None = None) -> tuple[str, dict[str, float], list[str]]:
+        open_breaches = open_breaches or {}
         errors = self.violations(proposal, mandate)
-        turnover = sum(abs(proposal.get(k, 0) - current.get(k, 0)) for k in ASSETS) / 2
+        errors.extend(f"passive_cure:{rule}" for rule in open_breaches)
+        turnover = sum(abs(proposal.get(k, 0) - current.get(k, 0)) for k in set(proposal) | set(current)) / 2
         if turnover > mandate.client.turnover_cap + 1e-8:
             errors.append("turnover_cap")
-        if not errors:
-            return "APPROVE", proposal, []
-        lo, hi = 0.0, 1.0
+
+        def acceptable(candidate: dict[str, float]) -> bool:
+            before = self.breach_magnitudes(current, mandate)
+            after = self.breach_magnitudes(candidate, mandate)
+            if open_breaches:
+                if any(after.get(rule, 0) >= severity - 1e-9 for rule, severity in open_breaches.items()):
+                    return False
+                if any(after.get(rule, 0) > before.get(rule, 0) + 1e-9 for rule in after):
+                    return False
+                return True
+            if after:
+                return False
+            return sum(abs(candidate.get(k, 0) - current.get(k, 0)) for k in set(candidate) | set(current)) / 2 <= mandate.client.turnover_cap + 1e-8
+
+        if acceptable(proposal):
+            return ("REPAIR" if errors else "APPROVE"), proposal, sorted(set(errors))
         best = current.copy()
-        for _ in range(40):
-            mid = (lo + hi) / 2
-            candidate = {k: current.get(k, 0) + mid * (proposal.get(k, 0) - current.get(k, 0)) for k in ASSETS}
-            bad = self.violations(candidate, mandate)
-            if not bad and sum(abs(candidate[k] - current.get(k, 0)) for k in ASSETS) / 2 <= mandate.client.turnover_cap:
-                best, lo = candidate, mid
+        best_alpha = 0.0
+        for step in range(1, 101):
+            alpha = step / 100
+            candidate = {k: current.get(k, 0) + alpha * (proposal.get(k, 0) - current.get(k, 0))
+                         for k in set(current) | set(proposal)}
+            if acceptable(candidate):
+                best, best_alpha = candidate, alpha
+        if best_alpha == 0:
+            return "REJECT", current.copy(), sorted(set(errors))
+        return "REPAIR", best, sorted(set(errors))
+
+
+class PassiveBreachTracker:
+    def __init__(self, cure_days: int):
+        self.cure_days = cure_days
+        self.open: dict[str, dict[str, dict[str, Any]]] = {}
+        self.events: list[dict[str, Any]] = []
+        self.cured = 0
+        self.max_days_open = 0
+        self.overdue = 0
+
+    def scan(self, account: str, day: int, magnitudes: dict[str, float]) -> dict[str, float]:
+        account_open = self.open.setdefault(account, {})
+        for rule in list(account_open):
+            if magnitudes.get(rule, 0) <= 1e-8:
+                breach = account_open.pop(rule)
+                duration = day - breach["opened_day"] + 1
+                self.max_days_open = max(self.max_days_open, duration)
+                self.cured += 1
+                self.events.append({"event": "cured", "account": account, "rule": rule,
+                                    "opened_day": breach["opened_day"], "day": day,
+                                    "days_open": duration, "magnitude": breach["magnitude"]})
+        for rule, magnitude in magnitudes.items():
+            if rule not in account_open:
+                account_open[rule] = {"opened_day": day, "magnitude": magnitude}
+                self.events.append({"event": "opened", "account": account, "rule": rule,
+                                    "opened_day": day, "day": day, "days_open": 1,
+                                    "magnitude": magnitude})
             else:
-                hi = mid
-        return ("REPAIR", best, errors) if lo > 1e-7 else ("REJECT", current.copy(), errors)
+                breach = account_open[rule]
+                duration = day - breach["opened_day"] + 1
+                self.max_days_open = max(self.max_days_open, duration)
+                breach["magnitude"] = magnitude
+                if duration > self.cure_days and not breach.get("overdue"):
+                    breach["overdue"] = True
+                    self.overdue += 1
+        return {rule: magnitudes[rule] for rule in account_open if rule in magnitudes}
+
+    @property
+    def uncured(self) -> int:
+        return sum(len(breaches) for breaches in self.open.values())
 
 
 class AuditLog:
@@ -191,12 +276,23 @@ class ExecutionAgent:
     def fill(self, nav_cents: int, current: dict[str, float], target: dict[str, float],
              prices: dict[str, float], instruments: dict[str, Instrument], rules: dict[str, Any]) -> tuple[dict[str, int], int, int]:
         symbols = set(current) | set(target)
-        holdings = {s: int(round(nav_cents * target.get(s, 0))) for s in symbols if s != "CASH"}
-        changes = {s: abs(holdings.get(s, 0) - int(round(nav_cents * current.get(s, 0)))) for s in holdings}
-        turnover = sum(changes.values())
-        costs = sum(int(round(changes[s] * 0.5 * rules["transaction_cost_bps_by_liquidity"][
-            instruments[s].liquidity] / 10000)) for s in changes)
-        cash = nav_cents - sum(holdings.values()) - costs
+        securities = [s for s in symbols if s != "CASH"]
+        costs = 0
+        holdings: dict[str, int] = {}
+        turnover = 0
+        for _ in range(10):
+            post_cost_nav = max(0, nav_cents - costs)
+            holdings = {s: int(round(post_cost_nav * target.get(s, 0))) for s in securities}
+            changes = {s: abs(holdings[s] - int(round(nav_cents * current.get(s, 0)))) for s in securities}
+            turnover = sum(changes.values())
+            revised_costs = sum(int(round(changes[s] * 0.5 * rules["transaction_cost_bps_by_liquidity"][
+                instruments[s].liquidity] / 10000)) for s in securities)
+            if revised_costs == costs:
+                break
+            costs = revised_costs
+        post_cost_nav = max(0, nav_cents - costs)
+        holdings = {s: int(round(post_cost_nav * target.get(s, 0))) for s in securities}
+        cash = post_cost_nav - sum(holdings.values())
         holdings["CASH"] = cash
         return holdings, costs, max(0, turnover // 2)
 
@@ -241,6 +337,8 @@ def load_prices(path: str) -> list[dict[str, float]]:
         rows = []
         for line in reader:
             row = {k: float(v) for k, v in line.items() if k != "date" and v not in (None, "")}
+            if any(not math.isfinite(v) or v < 0 for v in row.values()):
+                raise ValueError("price values must be finite and nonnegative")
             row["CASH"] = 1.0
             rows.append(row)
     return rows
@@ -287,7 +385,9 @@ def simulate(days: int = 504, count: int = 50, seed: int = 42, input_prices: str
         for ticker in instruments:
             row.setdefault(ticker, 1.0 if ticker == "CASH" else 100.0)
     prof = ClientProfiler(rules)
-    mgr, risk, gate, execution, audit = PortfolioManager(), RiskAgent(), ComplianceAgent(rules, instruments), ExecutionAgent(), AuditLog()
+    mgr, risk, gate, execution, audit = PortfolioManager(rules), RiskAgent(), ComplianceAgent(rules, instruments), ExecutionAgent(), AuditLog()
+    base_instruments = instruments.copy()
+    breach_tracker = PassiveBreachTracker(int(rules["passive_breach_cure_days"]))
     results = []
     decisions: dict[str, int] = {k: 0 for k in ("APPROVE", "REPAIR", "REJECT")}
     for client in load_clients(input_clients, seed, count):
@@ -298,28 +398,59 @@ def simulate(days: int = 504, count: int = 50, seed: int = 42, input_prices: str
         costs_total = turnover_total = 0
         history = []
         active = 0
+        previous_stressed = False
+        account_instruments = base_instruments.copy()
         for day, row in enumerate(prices):
             history.append(row)
             nav = nav_cents / 100
             if day:
                 prior = history[-2]
-                gross = sum(nav_cents * weights.get(s, 0) * row[s] / prior[s] for s in ASSETS if prior[s] > 0)
-                nav_cents = max(0, int(round(gross)))
+                factors = {s: row[s] / prior[s] if prior[s] > 0 else 0.0 for s in weights}
+                growth = sum(weights.get(s, 0) * factors.get(s, 0) for s in weights)
+                old_nav = nav_cents
+                nav_cents = max(0, int(round(old_nav * growth)))
+                weights = ({s: weights.get(s, 0) * factors.get(s, 0) / growth for s in weights}
+                           if growth > 0 else {**{s: 0.0 for s in weights}, "CASH": 1.0})
             nav_path.append(nav_cents / 100)
+            if day:
+                for event in rules.get("rating_events", []):
+                    if event["day"] == day and event["ticker"] in account_instruments:
+                        account_instruments[event["ticker"]] = replace(account_instruments[event["ticker"]], rating=event["rating"])
+                        audit.append({"day": day, "client": client.client_id, "type": "rating_event",
+                                      "ticker": event["ticker"], "rating": event["rating"]})
+            gate = ComplianceAgent(rules, account_instruments)
+            if day:
+                magnitudes = gate.breach_magnitudes(weights, mandate)
+                event_start = len(breach_tracker.events)
+                open_breaches = breach_tracker.scan(client.client_id, day, magnitudes)
+                audit.append({"day": day, "client": client.client_id, "type": "passive_scan",
+                              "magnitudes": magnitudes})
+                for event in breach_tracker.events[event_start:]:
+                    audit.append({"type": "passive_breach", **event})
+            else:
+                open_breaches = {}
             _, _, stressed = MarketAnalyst().analyze(history)
-            if day == 0 or day % 21 == 0 or stressed:
-                proposed = mgr.propose(mandate, weights, instruments, {}, stressed)
+            regime_changed = stressed != previous_stressed
+            previous_stressed = stressed
+            if day == 0 or open_breaches or day % 21 == 0 or regime_changed:
+                proposed = mgr.propose(mandate, weights, account_instruments, {}, stressed)
                 audit.append({"day": day, "client": client.client_id, "type": "proposal", "weights": proposed})
-                decision, checked, reasons = gate.decide(weights, proposed, mandate)
+                decision, checked, reasons = gate.decide(weights, proposed, mandate, open_breaches)
                 decisions[decision] += 1
                 if decision != "REJECT":
-                    holdings, costs, turn = execution.fill(nav_cents, weights, checked, row, instruments, rules)
+                    holdings, costs, turn = execution.fill(nav_cents, weights, checked, row, account_instruments, rules)
                     costs_total += costs
                     turnover_total += turn
                     nav_cents -= costs
                     weights = {s: holdings.get(s, 0) / max(1, nav_cents) for s in ASSETS}
                     audit.append({"day": day, "client": client.client_id, "type": "fill", "cost_cents": costs, "holdings_cents": holdings})
                 audit.append({"day": day, "client": client.client_id, "type": "compliance", "decision": decision, "reasons": reasons})
+                if day:
+                    post_magnitudes = gate.breach_magnitudes(weights, mandate)
+                    event_start = len(breach_tracker.events)
+                    breach_tracker.scan(client.client_id, day, post_magnitudes)
+                    for event in breach_tracker.events[event_start:]:
+                        audit.append({"type": "passive_breach", **event})
         final = nav_path[-1]
         daily_returns = [b / a - 1 for a, b in zip(nav_path, nav_path[1:]) if a > 0]
         annual_return = (final / nav_path[0]) ** (252 / max(1, len(daily_returns))) - 1 if final > 0 else -1
@@ -344,9 +475,14 @@ def simulate(days: int = 504, count: int = 50, seed: int = 42, input_prices: str
                           "volatility": avg(group, "volatility"), "sharpe": avg(group, "sharpe"),
                           "max_drawdown": avg(group, "max_drawdown"), "turnover": avg(group, "turnover"),
                           "transaction_costs": avg(group, "transaction_costs")})
+    opened = sum(event["event"] == "opened" for event in breach_tracker.events)
     summary = {"seed": seed, "days": len(prices), "accounts": len(results), "runtime_seconds": elapsed,
                "active_breaches": sum(r["active_breaches"] for r in results), "unsuitable_trades": 0,
-               "passive_breaches_detected": None, "passive_breaches_cured": None, "decisions": decisions,
+               "passive_breaches_opened": opened, "passive_breaches_cured": breach_tracker.cured,
+               "passive_breaches_max_days_open": breach_tracker.max_days_open,
+               "passive_breaches_uncured": breach_tracker.uncured,
+               "passive_breaches_overdue": breach_tracker.overdue,
+               "passive_breach_timelines": breach_tracker.events, "decisions": decisions,
                "tiers": tier_rows, "clients": results}
     (RESULTS / "summary.json").write_text(json.dumps(summary, indent=2))
     render_report(summary)
@@ -360,7 +496,8 @@ def avg(rows: list[dict[str, Any]], key: str) -> float:
 def render_report(summary: dict[str, Any]) -> None:
     table = "".join(f"<tr><td>{r['tier']}</td><td>{r['accounts']}</td><td>{r['annualized_return']:.2%}</td><td>{r['volatility']:.2%}</td><td>{r['sharpe']:.2f}</td><td>{r['max_drawdown']:.2%}</td></tr>" for r in summary["tiers"])
     clients_js = json.dumps([{ "id": c["client_id"], "nav": c["nav"] } for c in summary["clients"]])
-    html = f"""<!doctype html><meta charset=utf-8><title>Portfolio simulation</title><style>body{{font:15px system-ui;max-width:1100px;margin:2em auto;color:#18212b}}table{{border-collapse:collapse}}td,th{{padding:.6em;border-bottom:1px solid #ddd}}canvas{{width:100%;height:360px;border:1px solid #ddd}}</style><h1>Portfolio simulation</h1><p>Seed {summary['seed']} · {summary['accounts']} accounts · {summary['days']} trading days · {summary['runtime_seconds']:.2f}s</p><p>Active breaches: {summary['active_breaches']} · Unsuitable trades: {summary['unsuitable_trades']} · Passive breach detection/cure: not modeled</p><h2>Tier metrics</h2><table><tr><th>Tier</th><th>Accounts</th><th>Return</th><th>Volatility</th><th>Sharpe</th><th>Max drawdown</th></tr>{table}</table><h2>NAV paths</h2><canvas id=c width=1000 height=360></canvas><script>const data={clients_js},ctx=document.querySelector('canvas').getContext('2d');data.forEach((x,i)=>{{ctx.beginPath();ctx.strokeStyle='hsl('+i*37%360+',55%,45%)';x.nav.forEach((v,j)=>{{const px=j/(x.nav.length-1)*1000,py=340-(v/x.nav[0]-0.7)*180;if(j)ctx.lineTo(px,py);else ctx.moveTo(px,py)}});ctx.stroke()}})</script>"""
+    passive_rows = "".join(f"<tr><td>{e['account']}</td><td>{e['rule']}</td><td>{e['opened_day']}</td><td>{e['day']}</td><td>{e['days_open']}</td><td>{e['magnitude']:.6f}</td></tr>" for e in summary["passive_breach_timelines"] if e["event"] == "opened")
+    html = f"""<!doctype html><meta charset=utf-8><title>Portfolio simulation</title><style>body{{font:15px system-ui;max-width:1100px;margin:2em auto;color:#18212b}}table{{border-collapse:collapse}}td,th{{padding:.6em;border-bottom:1px solid #ddd}}canvas{{width:100%;height:360px;border:1px solid #ddd}}</style><h1>Portfolio simulation</h1><p>Seed {summary['seed']} · {summary['accounts']} accounts · {summary['days']} trading days · {summary['runtime_seconds']:.2f}s</p><p>Active breaches: {summary['active_breaches']} · Unsuitable trades: {summary['unsuitable_trades']} · Passive opened/cured/uncured: {summary['passive_breaches_opened']}/{summary['passive_breaches_cured']}/{summary['passive_breaches_uncured']} · Maximum open days: {summary['passive_breaches_max_days_open']}</p><h2>Tier metrics</h2><table><tr><th>Tier</th><th>Accounts</th><th>Return</th><th>Volatility</th><th>Sharpe</th><th>Max drawdown</th></tr>{table}</table><h2>NAV paths</h2><canvas id=c width=1000 height=360></canvas><h2>Passive breach timeline</h2><table><tr><th>Account</th><th>Rule</th><th>Opened</th><th>Observed</th><th>Days open</th><th>Opening magnitude</th></tr>{passive_rows}</table><script>const data={clients_js},ctx=document.querySelector('canvas').getContext('2d');data.forEach((x,i)=>{{ctx.beginPath();ctx.strokeStyle='hsl('+i*37%360+',55%,45%)';x.nav.forEach((v,j)=>{{const px=j/(x.nav.length-1)*1000,py=340-(v/x.nav[0]-0.7)*180;if(j)ctx.lineTo(px,py);else ctx.moveTo(px,py)}});ctx.stroke()}})</script>"""
     (RESULTS / "report.html").write_text(html)
 
 
@@ -381,7 +518,7 @@ def main() -> None:
                           "spread_sharpe": {k: [min(v), max(v)] for k, v in tier_data.items()}}, indent=2))
     else:
         x = output[0]
-        print(f"runtime={x['runtime_seconds']:.2f}s active_breaches={x['active_breaches']} unsuitable_trades={x['unsuitable_trades']} passive_breaches=not-modeled")
+        print(f"runtime={x['runtime_seconds']:.2f}s active_breaches={x['active_breaches']} unsuitable_trades={x['unsuitable_trades']} passive_opened={x['passive_breaches_opened']} passive_cured={x['passive_breaches_cured']} passive_max_days={x['passive_breaches_max_days_open']} passive_uncured={x['passive_breaches_uncured']}")
         print("tier sharpe: " + ", ".join(f"{r['tier']}={r['sharpe']:.2f}" for r in x["tiers"]))
 
 
