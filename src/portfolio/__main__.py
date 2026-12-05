@@ -72,11 +72,10 @@ class MarketAnalyst:
         returns = {k: [b[k] / a[k] - 1 for a, b in zip(sample, sample[1:]) if a[k] > 0]
                    for k in sample[-1] if k != "CASH"}
         means = {k: statistics.fmean(v[-20:]) * 252 for k, v in returns.items() if v}
-        vol = [statistics.pstdev([row[k] / prev[k] - 1 for prev, row in zip(sample[-21:-1], sample[-20:])
-                                  if prev[k] > 0]) * math.sqrt(252)
-               for k in means if len(sample) > 20]
-        market_vol = statistics.fmean(vol) if vol else 0.0
-        return means, {k: market_vol for k in means}, market_vol > 0.22
+        volatility = {k: statistics.pstdev(v[-20:]) * math.sqrt(252) if len(v) >= 20 else 0.0
+                      for k, v in returns.items()}
+        market_vol = statistics.fmean(volatility.values()) if volatility else 0.0
+        return means, volatility, market_vol > 0.22
 
 
 class PortfolioManager:
@@ -86,7 +85,8 @@ class PortfolioManager:
         self.issuer_target_cap = float(rules.get("single_issuer_cap", 0.20)) - float(rules.get("compliance_headroom", 0.002))
 
     def propose(self, mandate: Mandate, current: dict[str, float], instruments: dict[str, Instrument],
-                expected: dict[str, float], stressed: bool, cash_need: float = 0) -> dict[str, float]:
+                expected: dict[str, float], stressed: bool, cash_need: float = 0,
+                asset_volatility: dict[str, float] | None = None) -> dict[str, float]:
         equity_target = (mandate.equity_min + 0.4 * (mandate.equity_max - mandate.equity_min)
                          if stressed else (mandate.equity_min + mandate.equity_max) / 2)
         defensive = max(0.0, 1.0 - equity_target - mandate.client.liquidity_buffer)
@@ -114,6 +114,14 @@ class PortfolioManager:
             for s in result:
                 if s != "CASH":
                     result[s] *= factor
+        asset_volatility = asset_volatility or {}
+        estimated_volatility = math.sqrt(sum((result.get(s, 0) * asset_volatility.get(s, 0)) ** 2
+                                             for s in result))
+        if estimated_volatility > mandate.max_volatility:
+            scale = mandate.max_volatility * 0.98 / estimated_volatility
+            for s in result:
+                if s != "CASH":
+                    result[s] *= scale
         result["CASH"] = 1 - sum(result[s] for s in result if s != "CASH")
         total = sum(result.values())
         return result
@@ -135,6 +143,7 @@ class RiskAgent:
 class ComplianceAgent:
     def __init__(self, rules: dict[str, Any], instruments: dict[str, Instrument]):
         self.rules, self.instruments = rules, instruments
+        self.asset_volatility: dict[str, float] = {}
 
     def breach_magnitudes(self, weights: dict[str, float], mandate: Mandate) -> dict[str, float]:
         magnitudes: dict[str, float] = {}
@@ -148,6 +157,11 @@ class ComplianceAgent:
         eq_gap = max(mandate.equity_min - eq, eq - mandate.equity_max, 0.0)
         if eq_gap > 1e-8:
             magnitudes["equity_band"] = eq_gap
+        portfolio_volatility = math.sqrt(sum((weights.get(ticker, 0) * volatility) ** 2
+                                             for ticker, volatility in self.asset_volatility.items()))
+        volatility_gap = portfolio_volatility - mandate.max_volatility
+        if volatility_gap > 1e-8:
+            magnitudes["max_volatility"] = volatility_gap
         issuer: dict[str, float] = {}
         sector: dict[str, float] = {}
         restricted = 0.0
@@ -406,11 +420,18 @@ def simulate(days: int = 504, count: int = 50, seed: int = 42, input_prices: str
     mgr, risk, gate, execution, audit = PortfolioManager(rules), RiskAgent(), ComplianceAgent(rules, instruments), ExecutionAgent(), AuditLog()
     base_instruments = instruments.copy()
     breach_tracker = PassiveBreachTracker(int(rules["passive_breach_cure_days"]))
+    audit.append({"type": "run_start", "seed": seed, "initial_nav_cents": 10_000_000,
+                  "rules": rules, "instruments": {s: vars(x) for s, x in base_instruments.items()}})
     results = []
     decisions: dict[str, int] = {k: 0 for k in ("APPROVE", "REPAIR", "REJECT")}
     decision_reasons: dict[str, dict[str, int]] = {k: {} for k in ("REPAIR", "REJECT")}
     for client in load_clients(input_clients, seed, count):
         mandate = prof.profile(client)
+        audit.append({"type": "mandate", "client": client.client_id, "risk_tier": client.risk_tier,
+                      "liquidity_buffer": client.liquidity_buffer, "turnover_cap": client.turnover_cap,
+                      "equity_min": mandate.equity_min, "equity_max": mandate.equity_max,
+                      "credit_floor": mandate.credit_floor, "max_volatility": mandate.max_volatility,
+                      "restricted_sectors": sorted(mandate.restricted_sectors)})
         nav_cents = 10_000_000
         weights = {"CASH": 1.0, **{s: 0.0 for s in ASSETS[:-1]}}
         nav_path = []
@@ -430,14 +451,17 @@ def simulate(days: int = 504, count: int = 50, seed: int = 42, input_prices: str
                 nav_cents = max(0, int(round(old_nav * growth)))
                 weights = ({s: weights.get(s, 0) * factors.get(s, 0) / growth for s in weights}
                            if growth > 0 else {**{s: 0.0 for s in weights}, "CASH": 1.0})
-            nav_path.append(nav_cents / 100)
             if day:
                 for event in rules.get("rating_events", []):
                     if event["day"] == day and event["ticker"] in account_instruments:
                         account_instruments[event["ticker"]] = replace(account_instruments[event["ticker"]], rating=event["rating"])
                         audit.append({"day": day, "client": client.client_id, "type": "rating_event",
                                       "ticker": event["ticker"], "rating": event["rating"]})
+            audit.append({"day": day, "client": client.client_id, "type": "mark", "nav_cents": nav_cents,
+                          "weights": weights, "prices": row})
             gate = ComplianceAgent(rules, account_instruments)
+            expected_returns, asset_volatility, stressed = MarketAnalyst().analyze(history)
+            gate.asset_volatility = asset_volatility
             if day:
                 magnitudes = gate.breach_magnitudes(weights, mandate)
                 event_start = len(breach_tracker.events)
@@ -448,11 +472,11 @@ def simulate(days: int = 504, count: int = 50, seed: int = 42, input_prices: str
                     audit.append({"type": "passive_breach", **event})
             else:
                 open_breaches = {}
-            _, _, stressed = MarketAnalyst().analyze(history)
             regime_changed = stressed != previous_stressed
             previous_stressed = stressed
             if day == 0 or open_breaches or day % 21 == 0 or regime_changed:
-                proposed = mgr.propose(mandate, weights, account_instruments, {}, stressed)
+                proposed = mgr.propose(mandate, weights, account_instruments, expected_returns, stressed,
+                                       asset_volatility=asset_volatility)
                 audit.append({"day": day, "client": client.client_id, "type": "proposal", "weights": proposed})
                 decision, checked, reasons = gate.decide(weights, proposed, mandate, open_breaches)
                 decisions[decision] += 1
@@ -465,15 +489,19 @@ def simulate(days: int = 504, count: int = 50, seed: int = 42, input_prices: str
                     turnover_total += turn
                     nav_cents -= costs
                     weights = {s: holdings.get(s, 0) / max(1, nav_cents) for s in ASSETS}
-                    audit.append({"day": day, "client": client.client_id, "type": "fill", "cost_cents": costs, "holdings_cents": holdings})
+                    audit.append({"day": day, "client": client.client_id, "type": "fill",
+                                  "cost_cents": costs, "nav_cents": nav_cents, "holdings_cents": holdings})
                 audit.append({"day": day, "client": client.client_id, "type": "compliance", "decision": decision, "reasons": reasons})
                 if day:
                     post_magnitudes = gate.breach_magnitudes(weights, mandate)
+                    audit.append({"day": day, "client": client.client_id, "type": "passive_post_scan",
+                                  "magnitudes": post_magnitudes})
                     event_start = len(breach_tracker.events)
                     breach_tracker.scan(client.client_id, day, post_magnitudes)
                     for event in breach_tracker.events[event_start:]:
                         audit.append({"type": "passive_breach", **event})
-        final = nav_path[-1]
+            nav_path.append(nav_cents / 100)
+        final = nav_cents / 100
         daily_returns = [b / a - 1 for a, b in zip(nav_path, nav_path[1:]) if a > 0]
         annual_return = (final / nav_path[0]) ** (252 / max(1, len(daily_returns))) - 1 if final > 0 else -1
         vol = statistics.pstdev(daily_returns) * math.sqrt(252) if len(daily_returns) > 1 else 0
@@ -483,6 +511,7 @@ def simulate(days: int = 504, count: int = 50, seed: int = 42, input_prices: str
             peak = max(peak, n)
             max_dd = max(max_dd, (peak - n) / peak if peak else 0)
         results.append({"client_id": client.client_id, "risk_tier": client.risk_tier, "final_nav": round(final, 2),
+                        "final_nav_cents": nav_cents, "final_weights": weights,
                         "annualized_return": annual_return, "volatility": vol, "sharpe": sharpe,
                         "max_drawdown": max_dd, "turnover": turnover_total / 100,
                         "transaction_costs": costs_total / 100, "nav": [round(x, 2) for x in nav_path],

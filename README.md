@@ -17,6 +17,8 @@ make bench
 
 Outputs are written to `results/summary.json`, `results/report.html` and `results/audit.jsonl`. `make test` runs the invariant and adversarial tests locally. The container uses Python 3.11 and only the standard library, so runtime has no package downloads.
 
+The container runs `portfolio.verify` after the simulation. The independent replay checks the audit hash chain, daily NAV marks, cent accounting, turnover and compliance rules, then compares final positions against the summary. It exits nonzero if it finds an active, unsuitable or uncured passive breach.
+
 Price CSV format: `date,<ticker...>` with one row per trading day. Unknown tickers are accepted as generic BBB equities. Client CSV format: `client_id,risk_tier,horizon_years,liquidity_buffer,turnover_cap,esg_exclusions`; exclusions are semicolon-separated sector names. Configurable limits live in `config/`.
 
 The implementation uses Python's standard library only, so its dependency lock is empty and runtime package installation is unnecessary. It does not use the requested scientific Python stack or a general numerical optimizer. See `SUBMISSION.md` for other limitations.
