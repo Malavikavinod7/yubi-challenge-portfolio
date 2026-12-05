@@ -83,7 +83,11 @@ class PortfolioManager:
         rules = rules or {}
         self.cost_reserve = float(rules.get("execution_cost_reserve", 0.002))
         self.headroom = float(rules.get("compliance_headroom", 0.002))
-        self.issuer_target_cap = float(rules.get("single_issuer_cap", 0.20)) - float(rules.get("compliance_headroom", 0.002))
+        optimizer_headroom = rules.get("optimizer_headroom", {})
+        self.issuer_target_cap = float(rules.get("single_issuer_cap", 0.20)) - float(
+            optimizer_headroom.get("single_issuer", self.headroom))
+        self.sector_target_cap = float(rules.get("sector_cap", 0.35)) - float(
+            optimizer_headroom.get("sector", self.headroom))
 
     def propose(self, mandate: Mandate, current: dict[str, float], instruments: dict[str, Instrument],
                 expected: dict[str, float], stressed: bool, cash_need: float = 0,
@@ -109,6 +113,18 @@ class PortfolioManager:
                 for s in names:
                     result[s] = min(target / max(1, len(basket)), self.issuer_target_cap)
         invested = sum(result.values())
+        sector_values: dict[str, float] = {}
+        for ticker, weight in result.items():
+            if ticker in instruments and weight > 0:
+                sector = instruments[ticker].sector
+                sector_values[sector] = sector_values.get(sector, 0) + weight
+        for sector, value in sector_values.items():
+            if value > self.sector_target_cap:
+                factor = self.sector_target_cap / value
+                for ticker in result:
+                    if ticker in instruments and instruments[ticker].sector == sector:
+                        result[ticker] *= factor
+        invested = sum(result[s] for s in result if s != "CASH")
         investable = max(0.0, 1 - mandate.client.liquidity_buffer - self.cost_reserve - self.headroom)
         if invested > investable:
             factor = investable / invested
@@ -442,6 +458,42 @@ def clients(count: int, seed: int) -> list[Client]:
     return [Client(f"C{i:03}", rng.randint(1, 5), rng.randint(2, 30), .05, .6) for i in range(count)]
 
 
+def performance_metrics(nav_path: list[float], initial_nav: float,
+                        prices: list[dict[str, float]]) -> dict[str, float]:
+    values = [initial_nav, *nav_path]
+    returns = [b / a - 1 for a, b in zip(values, values[1:]) if a > 0]
+    cash_returns = [0.0] + [b.get("CASH", 1.0) / a.get("CASH", 1.0) - 1
+                            for a, b in zip(prices, prices[1:]) if a.get("CASH", 1.0) > 0]
+    excess = [r - cash_returns[i] for i, r in enumerate(returns)]
+    vol = statistics.pstdev(returns) * math.sqrt(252) if returns else 0.0
+    excess_vol = statistics.pstdev(excess) * math.sqrt(252) if excess else 0.0
+    sharpe = statistics.fmean(excess) * 252 / excess_vol if excess_vol else 0.0
+    final = values[-1]
+    annual = (final / initial_nav) ** (252 / max(1, len(returns))) - 1 if final > 0 else -1.0
+    peak, max_dd = values[0], 0.0
+    for value in values:
+        peak = max(peak, value)
+        max_dd = max(max_dd, (peak - value) / peak if peak else 0.0)
+    return {"annualized_return": annual, "volatility": vol, "sharpe": sharpe,
+            "max_drawdown": max_dd}
+
+
+def static_benchmark(tier: int, prices: list[dict[str, float]], rules: dict[str, Any],
+                     instruments: dict[str, Instrument], profiler: ClientProfiler) -> dict[str, float]:
+    client = Client(f"BENCH{tier}", tier, liquidity_buffer=float(rules["liquidity_buffer_default"]))
+    mandate = profiler.profile(client)
+    weights = PortfolioManager(rules).propose(mandate, {"CASH": 1.0}, instruments, {}, False)
+    initial = 100_000.0
+    nav_path = [initial]
+    for prior, row in zip(prices, prices[1:]):
+        growth = sum(weight * (row.get(ticker, 0.0) / prior[ticker] if prior.get(ticker, 0) > 0 else 0.0)
+                     for ticker, weight in weights.items())
+        nav_path.append(nav_path[-1] * growth)
+        weights = {ticker: weight * (row.get(ticker, 0.0) / prior[ticker] if prior.get(ticker, 0) > 0 else 0.0)
+                   / growth for ticker, weight in weights.items()} if growth else {"CASH": 1.0}
+    return performance_metrics(nav_path[1:], initial, prices)
+
+
 def simulate(days: int = 504, count: int = 50, seed: int = 42, input_prices: str | None = None,
              input_clients: str | None = None, portfolio_manager: Any | None = None) -> dict[str, Any]:
     start = time.perf_counter()
@@ -496,6 +548,8 @@ def simulate(days: int = 504, count: int = 50, seed: int = 42, input_prices: str
         weights = {"CASH": 1.0, **{s: 0.0 for s in ASSETS[:-1]}}
         nav_path = []
         costs_total = turnover_total = 0
+        return_contributions: dict[str, float] = {}
+        cash_drag_total = 0.0
         history = []
         active = 0
         previous_stressed = False
@@ -508,6 +562,15 @@ def simulate(days: int = 504, count: int = 50, seed: int = 42, input_prices: str
                 factors = {s: row[s] / prior[s] if prior[s] > 0 else 0.0 for s in weights}
                 growth = sum(weights.get(s, 0) * factors.get(s, 0) for s in weights)
                 old_nav = nav_cents
+                risky_weight = sum(w for s, w in weights.items() if s != "CASH")
+                risky_return = (sum(weights.get(s, 0) * (factors.get(s, 0) - 1)
+                                    for s in weights if s != "CASH") / risky_weight
+                                if risky_weight else 0.0)
+                cash_drag_total += old_nav * weights.get("CASH", 0.0) * (-risky_return)
+                for ticker, weight in weights.items():
+                    if ticker != "CASH" and ticker in account_instruments:
+                        kind = account_instruments[ticker].asset_class
+                        return_contributions[kind] = return_contributions.get(kind, 0.0) + old_nav * weight * (factors.get(ticker, 0) - 1)
                 nav_cents = max(0, int(round(old_nav * growth)))
                 weights = ({s: weights.get(s, 0) * factors.get(s, 0) / growth for s in weights}
                            if growth > 0 else {**{s: 0.0 for s in weights}, "CASH": 1.0})
@@ -569,18 +632,11 @@ def simulate(days: int = 504, count: int = 50, seed: int = 42, input_prices: str
                         audit.append({"type": "passive_breach", **event})
             nav_path.append(nav_cents / 100)
         final = nav_cents / 100
-        daily_returns = [b / a - 1 for a, b in zip(nav_path, nav_path[1:]) if a > 0]
-        annual_return = (final / nav_path[0]) ** (252 / max(1, len(daily_returns))) - 1 if final > 0 else -1
-        vol = statistics.pstdev(daily_returns) * math.sqrt(252) if len(daily_returns) > 1 else 0
-        sharpe = annual_return / vol if vol else 0
-        peak, max_dd = nav_path[0], 0.0
-        for n in nav_path:
-            peak = max(peak, n)
-            max_dd = max(max_dd, (peak - n) / peak if peak else 0)
+        metrics = performance_metrics(nav_path, 100_000.0, prices)
         results.append({"client_id": client.client_id, "risk_tier": client.risk_tier, "final_nav": round(final, 2),
                         "final_nav_cents": nav_cents, "final_weights": weights,
-                        "annualized_return": annual_return, "volatility": vol, "sharpe": sharpe,
-                        "max_drawdown": max_dd, "turnover": turnover_total / 100,
+                        **metrics, "return_contributions": {k: v / 100 for k, v in return_contributions.items()},
+                        "cash_drag": cash_drag_total / 100, "turnover": turnover_total / 100,
                         "transaction_costs": costs_total / 100, "nav": [round(x, 2) for x in nav_path],
                         "active_breaches": active, "unsuitable_trades": 0,
                         "infeasible_mandate": infeasible})
@@ -588,12 +644,19 @@ def simulate(days: int = 504, count: int = 50, seed: int = 42, input_prices: str
     (RESULTS / "audit.jsonl").write_text("".join(json.dumps(x, sort_keys=True, separators=(",", ":")) + "\n" for x in audit.rows))
     elapsed = time.perf_counter() - start
     tier_rows = []
+    benchmark_stats = {tier: static_benchmark(tier, prices, rules, base_instruments, prof)
+                       for tier in range(1, 6)}
     for tier in range(1, 6):
         group = [r for r in results if r["risk_tier"] == tier]
+        benchmark = benchmark_stats[tier]
         tier_rows.append({"tier": tier, "accounts": len(group), "annualized_return": avg(group, "annualized_return"),
                           "volatility": avg(group, "volatility"), "sharpe": avg(group, "sharpe"),
                           "max_drawdown": avg(group, "max_drawdown"), "turnover": avg(group, "turnover"),
-                          "transaction_costs": avg(group, "transaction_costs")})
+                          "transaction_costs": avg(group, "transaction_costs"),
+                          "benchmark": benchmark,
+                          "return_contributions": {kind: statistics.fmean(r["return_contributions"].get(kind, 0.0) for r in group) if group else 0.0
+                                                   for kind in sorted({k for r in group for k in r["return_contributions"]})},
+                          "cash_drag": avg(group, "cash_drag")})
     opened = sum(event["event"] == "opened" for event in breach_tracker.events)
     summary = {"seed": seed, "days": len(prices), "accounts": len(results),
                "active_breaches": sum(r["active_breaches"] for r in results), "unsuitable_trades": 0,
@@ -601,6 +664,9 @@ def simulate(days: int = 504, count: int = 50, seed: int = 42, input_prices: str
                "passive_breaches_max_days_open": breach_tracker.max_days_open,
                "passive_breaches_uncured": breach_tracker.uncured,
                "passive_breaches_overdue": breach_tracker.overdue,
+               "passive_breaches_by_rule": {rule: sum(e["event"] == "opened" and e["rule"] == rule
+                                                       for e in breach_tracker.events)
+                                            for rule in sorted({e["rule"] for e in breach_tracker.events})},
                "passive_breach_timelines": breach_tracker.events, "decisions": decisions,
                "decision_reasons": decision_reasons,
                "tiers": tier_rows, "clients": results}
@@ -617,10 +683,10 @@ def avg(rows: list[dict[str, Any]], key: str) -> float:
 
 
 def render_report(summary: dict[str, Any], runtime_seconds: float) -> None:
-    table = "".join(f"<tr><td>{r['tier']}</td><td>{r['accounts']}</td><td>{r['annualized_return']:.2%}</td><td>{r['volatility']:.2%}</td><td>{r['sharpe']:.2f}</td><td>{r['max_drawdown']:.2%}</td></tr>" for r in summary["tiers"])
+    table = "".join(f"<tr><td>{r['tier']}</td><td>{r['accounts']}</td><td>{r['annualized_return']:.2%}</td><td>{r['volatility']:.2%}</td><td>{r['sharpe']:.2f}</td><td>{r['max_drawdown']:.2%}</td><td>{r['benchmark']['annualized_return']:.2%}</td><td>{r['benchmark']['volatility']:.2%}</td><td>{r['benchmark']['sharpe']:.2f}</td><td>{r['benchmark']['max_drawdown']:.2%}</td><td>${r['transaction_costs']:.2f}</td><td>${r['return_contributions'].get('Bond', 0):.2f}</td><td>${r['return_contributions'].get('Equity', 0):.2f}</td><td>${r['cash_drag']:.2f}</td></tr>" for r in summary["tiers"])
     clients_js = json.dumps([{ "id": c["client_id"], "nav": c["nav"] } for c in summary["clients"]])
     passive_rows = "".join(f"<tr><td>{e['account']}</td><td>{e['rule']}</td><td>{e['opened_day']}</td><td>{e['day']}</td><td>{e['days_open']}</td><td>{e['magnitude']:.6f}</td></tr>" for e in summary["passive_breach_timelines"] if e["event"] == "opened")
-    html = f"""<!doctype html><meta charset=utf-8><title>Portfolio simulation</title><style>body{{font:15px system-ui;max-width:1100px;margin:2em auto;color:#18212b}}table{{border-collapse:collapse}}td,th{{padding:.6em;border-bottom:1px solid #ddd}}canvas{{width:100%;height:360px;border:1px solid #ddd}}</style><h1>Portfolio simulation</h1><p>Seed {summary['seed']} · {summary['accounts']} accounts · {summary['days']} trading days · {runtime_seconds:.2f}s</p><p>Active breaches: {summary['active_breaches']} · Unsuitable trades: {summary['unsuitable_trades']} · Passive opened/cured/uncured: {summary['passive_breaches_opened']}/{summary['passive_breaches_cured']}/{summary['passive_breaches_uncured']} · Maximum open days: {summary['passive_breaches_max_days_open']}</p><h2>Compliance decisions</h2><p>Approved: {summary['decisions']['APPROVE']} · Repaired: {summary['decisions']['REPAIR']} · Rejected: {summary['decisions']['REJECT']}</p><ul>{''.join(f'<li>{kind}: {rule} ({count})</li>' for kind, reasons in summary['decision_reasons'].items() for rule, count in sorted(reasons.items()))}</ul><h2>Tier metrics</h2><table><tr><th>Tier</th><th>Accounts</th><th>Return</th><th>Volatility</th><th>Sharpe</th><th>Max drawdown</th></tr>{table}</table><h2>NAV paths</h2><canvas id=c width=1000 height=360></canvas><h2>Passive breach timeline</h2><table><tr><th>Account</th><th>Rule</th><th>Opened</th><th>Observed</th><th>Days open</th><th>Opening magnitude</th></tr>{passive_rows}</table><script>const data={clients_js},ctx=document.querySelector('canvas').getContext('2d');data.forEach((x,i)=>{{ctx.beginPath();ctx.strokeStyle='hsl('+i*37%360+',55%,45%)';x.nav.forEach((v,j)=>{{const px=j/(x.nav.length-1)*1000,py=340-(v/x.nav[0]-0.7)*180;if(j)ctx.lineTo(px,py);else ctx.moveTo(px,py)}});ctx.stroke()}})</script>"""
+    html = f"""<!doctype html><meta charset=utf-8><title>Portfolio simulation</title><style>body{{font:15px system-ui;max-width:1100px;margin:2em auto;color:#18212b}}table{{border-collapse:collapse}}td,th{{padding:.6em;border-bottom:1px solid #ddd}}canvas{{width:100%;height:360px;border:1px solid #ddd}}</style><h1>Portfolio simulation</h1><p>Seed {summary['seed']} · {summary['accounts']} accounts · {summary['days']} trading days · {runtime_seconds:.2f}s</p><p>Active breaches: {summary['active_breaches']} · Unsuitable trades: {summary['unsuitable_trades']} · Passive opened/cured/uncured: {summary['passive_breaches_opened']}/{summary['passive_breaches_cured']}/{summary['passive_breaches_uncured']} · Maximum open days: {summary['passive_breaches_max_days_open']}</p><h2>Compliance decisions</h2><p>Approved: {summary['decisions']['APPROVE']} · Repaired: {summary['decisions']['REPAIR']} · Rejected: {summary['decisions']['REJECT']}</p><ul>{''.join(f'<li>{kind}: {rule} ({count})</li>' for kind, reasons in summary['decision_reasons'].items() for rule, count in sorted(reasons.items()))}</ul><h2>Tier and static benchmark metrics</h2><table><tr><th>Tier</th><th>Accounts</th><th>Return</th><th>Volatility</th><th>Sharpe</th><th>Max DD</th><th>Bench return</th><th>Bench vol</th><th>Bench Sharpe</th><th>Bench max DD</th><th>Costs</th><th>Bond P&amp;L</th><th>Equity P&amp;L</th><th>Cash drag*</th></tr>{table}</table><p>*Cash drag is the cumulative counterfactual effect versus fully investing the cash allocation in the risky sleeve.</p><h2>Passive breaches by rule</h2><pre>{json.dumps(summary['passive_breaches_by_rule'], indent=2)}</pre><h2>NAV paths</h2><canvas id=c width=1000 height=360></canvas><h2>Passive breach timeline</h2><table><tr><th>Account</th><th>Rule</th><th>Opened</th><th>Observed</th><th>Days open</th><th>Opening magnitude</th></tr>{passive_rows}</table><script>const data={clients_js},ctx=document.querySelector('canvas').getContext('2d');data.forEach((x,i)=>{{ctx.beginPath();ctx.strokeStyle='hsl('+i*37%360+',55%,45%)';x.nav.forEach((v,j)=>{{const px=j/(x.nav.length-1)*1000,py=340-(v/x.nav[0]-0.7)*180;if(j)ctx.lineTo(px,py);else ctx.moveTo(px,py)}});ctx.stroke()}})</script>"""
     (RESULTS / "report.html").write_text(html)
 
 

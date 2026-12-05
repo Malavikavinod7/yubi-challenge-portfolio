@@ -23,6 +23,7 @@ from portfolio.__main__ import (  # noqa: E402
     load_prices,
     load_rules,
     make_universe,
+    performance_metrics,
     simulate,
 )
 from portfolio.verify import VerificationError, verify  # noqa: E402
@@ -40,6 +41,20 @@ class GarbageOptimizer:
 
 
 class PortfolioTests(unittest.TestCase):
+    def test_sharpe_uses_daily_excess_return_over_cash(self):
+        prices = [{"CASH": 1.0}, {"CASH": 1.0}, {"CASH": 1.0}]
+        metrics = performance_metrics([100.0, 101.0, 102.01], 100.0, prices)
+        self.assertGreater(metrics["sharpe"], 0)
+        self.assertAlmostEqual(metrics["annualized_return"], (1.0201 ** (252 / 3)) - 1)
+
+    def test_optimizer_headroom_is_separate_from_hard_limits(self):
+        rules = load_rules()
+        rules["optimizer_headroom"] = {"single_issuer": 0.01, "sector": 0.02}
+        manager = PortfolioManager(rules)
+        self.assertAlmostEqual(manager.issuer_target_cap, rules["single_issuer_cap"] - 0.01)
+        self.assertAlmostEqual(manager.sector_target_cap, rules["sector_cap"] - 0.02)
+        self.assertAlmostEqual(rules["single_issuer_cap"], 0.20)
+
     @classmethod
     def setUpClass(cls):
         cls.rules = load_rules()
