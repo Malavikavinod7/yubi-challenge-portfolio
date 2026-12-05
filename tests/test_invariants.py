@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from hypothesis import assume, given, settings, strategies as st
 
@@ -38,6 +39,18 @@ class GarbageOptimizer:
         values = [self.rng.random() for _ in ASSETS]
         total = sum(values)
         return dict(zip(ASSETS, [value / total for value in values]))
+
+
+class ViolatingOptimizer:
+    def __init__(self):
+        self.calls = 0
+
+    def propose(self, mandate, current, instruments, expected, stressed, cash_need=0,
+                asset_volatility=None):
+        self.calls += 1
+        if self.calls > 1:
+            return {**{ticker: 0.0 for ticker in ASSETS}, "CASH": 1.0}
+        return {**{ticker: 0.0 for ticker in ASSETS}, "A00": 0.5, "CASH": 0.5}
 
 
 class PortfolioTests(unittest.TestCase):
@@ -237,8 +250,23 @@ class PortfolioTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             bad = Path(directory) / "audit.jsonl"
             bad.write_text("\n".join(lines) + "\n")
-            with self.assertRaises(VerificationError):
+            with self.assertRaisesRegex(VerificationError, "hash chain failed"):
                 verify(bad, root / "summary.json")
+
+    def test_independent_verifier_detects_sabotaged_compliance_approval(self):
+        with tempfile.TemporaryDirectory() as directory:
+            client_path = self.write_clients(
+                directory, [["sabotage", 1, 10, .05, .6, ""]])
+
+            def wrongly_approve(self, current, proposed, mandate, open_breaches=None):
+                return "APPROVE", proposed, ["sabotage test"]
+
+            with patch.object(ComplianceAgent, "decide", wrongly_approve):
+                simulate(10, 1, 93, input_clients=client_path,
+                         portfolio_manager=ViolatingOptimizer())
+            root = Path(__file__).resolve().parents[1] / "results"
+            with self.assertRaisesRegex(VerificationError, "active breach created by trade"):
+                verify(root / "audit.jsonl", root / "summary.json")
 
     def test_summary_json_is_byte_identical_for_same_seed(self):
         simulate(25, 2, 71)
