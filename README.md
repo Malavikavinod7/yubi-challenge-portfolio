@@ -14,6 +14,7 @@ Requires Docker with the Linux engine running.
 make run
 make bench
 make stress
+make scale
 ```
 
 The CLI accepts `--accounts N`, `--days N`, `--seed N`, `--rules PATH`,

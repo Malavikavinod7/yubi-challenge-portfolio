@@ -11,3 +11,6 @@ bench:
 
 stress:
 	uv run --locked -- python -m portfolio.stress
+
+scale:
+	uv run --locked -- python -m portfolio.scale

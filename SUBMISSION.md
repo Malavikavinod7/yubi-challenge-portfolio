@@ -43,7 +43,15 @@ The optimizer buffer reduced passive openings from 582 to 36: issuer-cap 546→0
 
 ## 7. Trade-Off Analysis & Scalability Limits
 
-The per-account daily loop is the primary scaling cost. At 500 accounts, tier model portfolios with client-specific tilts, warm-started numerical optimization and process-level account parallelism are reasonable next steps. Aggregating cross-account bond orders would need deterministic fair allocation of partial fills. Current independent account execution avoids that allocation problem.
+Measured locally on Windows, 504 days, seed 42; timings include independent replay:
+
+| Accounts | Simulation | Simulation + verifier |
+|---:|---:|---:|
+| 50 | 9.03s | 18.65s |
+| 200 | 49.72s | 83.59s |
+| 500 | 115.05s | 201.21s |
+
+Runtime grows with account-day records; audit replay costs nearly as much as simulation at 500 accounts. Parallel accounts and deterministic shared-order allocation are possible next steps.
 
 ## 8. AI Assistance Audit Log
 
