@@ -151,6 +151,8 @@ def simulate(
         history = []
         active = 0
         previous_stressed = False
+        stress_candidate = False
+        stress_candidate_days = 0
         account_instruments = base_instruments.copy()
         for day, row in enumerate(prices):
             history.append(row)
@@ -232,6 +234,21 @@ def simulate(
                 covariance,
                 stressed,
             ) = market_analysis[day]
+            prior_stressed = previous_stressed
+            de_risk_enabled = rules["strategy"]["stress_de_risk_enabled"]
+            hysteresis_days = rules["strategy"]["regime_hysteresis_days"]
+            if stressed == previous_stressed:
+                stress_candidate = stressed
+                stress_candidate_days = 0
+            elif stressed == stress_candidate:
+                stress_candidate_days += 1
+            else:
+                stress_candidate = stressed
+                stress_candidate_days = 1
+            if stressed != previous_stressed and stress_candidate_days >= hysteresis_days:
+                previous_stressed = stressed
+                stress_candidate_days = 0
+            active_stressed = previous_stressed if de_risk_enabled else False
             gate.covariance_tickers = covariance_tickers
             gate.covariance = covariance
             if day:
@@ -250,8 +267,8 @@ def simulate(
                     audit.append({"type": "passive_breach", **event})
             else:
                 open_breaches = {}
-            regime_changed = stressed != previous_stressed
-            previous_stressed = stressed
+            prior_active_stressed = prior_stressed if de_risk_enabled else False
+            regime_changed = day > 0 and active_stressed != prior_active_stressed
             if (
                 day == 0
                 or open_breaches
@@ -263,7 +280,7 @@ def simulate(
                     weights,
                     account_instruments,
                     expected_returns,
-                    stressed,
+                    active_stressed,
                     covariance_tickers=covariance_tickers,
                     covariance=covariance,
                 )
@@ -282,7 +299,7 @@ def simulate(
                         weights,
                         account_instruments,
                         expected_returns,
-                        stressed,
+                        active_stressed,
                         covariance_tickers=covariance_tickers,
                         covariance=covariance,
                     )

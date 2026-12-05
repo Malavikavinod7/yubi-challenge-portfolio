@@ -4,6 +4,8 @@ import argparse
 import json
 import logging
 import statistics
+import tempfile
+from pathlib import Path
 
 from portfolio.config import load_rules
 from portfolio.scenarios import SCENARIOS
@@ -41,16 +43,65 @@ def main() -> None:
         for s in seeds
     ]
     if args.bench:
+        no_derisk_rules = json.loads(json.dumps(rules))
+        no_derisk_rules["strategy"]["stress_de_risk_enabled"] = False
+        with tempfile.TemporaryDirectory() as directory:
+            no_derisk_path = Path(directory) / "rules.json"
+            no_derisk_path.write_text(json.dumps(no_derisk_rules))
+            no_derisk_output = [
+                simulate(
+                    days,
+                    accounts,
+                    seed,
+                    args.prices,
+                    args.clients,
+                    rules_path=no_derisk_path,
+                    scenario=args.scenario,
+                )
+                for seed in seeds
+            ]
+        seed_results = []
+        for seed, active_result, no_derisk_result in zip(seeds, output, no_derisk_output):
+            for tier in range(1, len(rules["max_volatility_by_tier"]) + 1):
+                active = next(row for row in active_result["tiers"] if row["tier"] == tier)
+                no_derisk = next(row for row in no_derisk_result["tiers"] if row["tier"] == tier)
+                seed_results.append(
+                    {
+                        "seed": seed,
+                        "tier": tier,
+                        "active_sharpe": active["sharpe"],
+                        "benchmark_sharpe": active["benchmark"]["sharpe"],
+                        "active_turnover": active["turnover"],
+                        "active_costs": active["transaction_costs"],
+                        "no_derisk_sharpe": no_derisk["sharpe"],
+                        "no_derisk_turnover": no_derisk["turnover"],
+                        "no_derisk_costs": no_derisk["transaction_costs"],
+                    }
+                )
         tier_data = {
-            t: [next(x for x in r["tiers"] if x["tier"] == t)["sharpe"] for r in output]
-            for t in range(1, len(rules["max_volatility_by_tier"]) + 1)
+            tier: [row for row in seed_results if row["tier"] == tier]
+            for tier in range(1, len(rules["max_volatility_by_tier"]) + 1)
         }
         print(
             json.dumps(
                 {
                     "seeds": list(seeds),
-                    "mean_sharpe": {k: statistics.fmean(v) for k, v in tier_data.items()},
-                    "spread_sharpe": {k: [min(v), max(v)] for k, v in tier_data.items()},
+                    "per_seed_tier": seed_results,
+                    "mean_by_tier": {
+                        tier: {
+                            key: statistics.fmean(row[key] for row in rows)
+                            for key in (
+                                "active_sharpe",
+                                "benchmark_sharpe",
+                                "active_turnover",
+                                "active_costs",
+                                "no_derisk_sharpe",
+                                "no_derisk_turnover",
+                                "no_derisk_costs",
+                            )
+                        }
+                        for tier, rows in tier_data.items()
+                    },
                 },
                 indent=2,
             )

@@ -23,6 +23,7 @@ class PortfolioManager:
             rating: index for index, rating in enumerate(rules["market_model"]["rating_order"])
         }
         optimizer_headroom = rules.get("optimizer_headroom", {})
+        self.asset_class_headroom = float(optimizer_headroom["asset_class_band"])
         self.issuer_target_cap = float(rules["single_issuer_cap"]) - float(
             optimizer_headroom["single_issuer"]
         )
@@ -42,6 +43,12 @@ class PortfolioManager:
         equity_target = self.risk.equity_target(
             mandate, stressed, self.rules["strategy"]["stress_equity_target_blend"]
         )
+        minimum_equity = mandate.equity_min + self.asset_class_headroom
+        maximum_equity = mandate.equity_max - self.asset_class_headroom
+        if minimum_equity <= maximum_equity:
+            equity_target = min(max(equity_target, minimum_equity), maximum_equity)
+        else:
+            equity_target = (mandate.equity_min + mandate.equity_max) / 2
         defensive = max(0.0, 1.0 - equity_target - mandate.client.liquidity_buffer)
         if sum(v for s, v in current.items() if s != "CASH") <= self.tolerance:
             initial_budget = min(
@@ -97,7 +104,7 @@ class PortfolioManager:
                 for s in result
                 if s in instruments and instruments[s].asset_class == "Equity"
             )
-            equity_floor = mandate.equity_min + self.headroom
+            equity_floor = minimum_equity
             equity_scale = min(1.0, equity_floor / equity_weight) if equity_weight else 0.0
             equity = {
                 s: result[s] * equity_scale

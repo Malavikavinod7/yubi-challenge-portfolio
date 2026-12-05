@@ -45,16 +45,29 @@ def generate_market(
     model = rules["market_model"]
     analytics = rules["analytics"]
     calculation = rules["calculation"]
+    probabilities = model["regime_probabilities"]
+    long_run = model["annual_log_return_targets"]
+    stressed_returns = model["stressed_annual_log_returns"]
+    stressed_periods = int(probabilities["stressed"] * analytics["stress_cycle_periods"])
+    normal_drift = {
+        group: (target - probabilities["stressed"] * stressed_returns[group])
+        / probabilities["normal"]
+        for group, target in long_run.items()
+        if group != "risk_free"
+    }
+    ratings = model["rating_order"]
+    investment_grade_index = ratings.index("BBB")
     rng = random.Random(seed)
     prices = {s: model["normal_price"] for s in ASSETS[:-1]}
     rows = []
     for d in range(days):
-        stressed = (
-            d // analytics["stress_period_days"] % analytics["stress_cycle_periods"]
-            == analytics["stress_period_index"]
-        )
+        cycle_period = d // analytics["stress_period_days"] % analytics["stress_cycle_periods"]
+        stress_offset = (cycle_period - analytics["stress_period_index"]) % analytics[
+            "stress_cycle_periods"
+        ]
+        stressed = stress_offset < stressed_periods
         common = rng.gauss(
-            model["normal_drift"] if not stressed else model["stressed_drift"],
+            0.0,
             model["normal_common_volatility"]
             if not stressed
             else model["stressed_common_volatility"],
@@ -62,7 +75,19 @@ def generate_market(
         row = {"CASH": calculation["cash_price"]}
         for i, s in enumerate(ASSETS[:-1]):
             equity_asset = i < model["equity_asset_count"]
-            drift = model["normal_drift"] if equity_asset else model["bond_drift"]
+            if equity_asset:
+                group = "equity"
+            else:
+                rating_index = min(
+                    len(ratings) - 2,
+                    (i - model["equity_asset_count"]) // model["bond_rating_bucket_size"],
+                )
+                group = (
+                    "investment_grade_bond"
+                    if rating_index <= investment_grade_index
+                    else "high_yield_bond"
+                )
+            drift = stressed_returns[group] if stressed else normal_drift[group]
             vol = model["equity_volatility"] if equity_asset else model["bond_volatility"]
             loading = (
                 model["equity_common_loading"] if equity_asset else model["bond_common_loading"]
@@ -70,9 +95,8 @@ def generate_market(
             prices[s] = max(
                 calculation["minimum_price"],
                 prices[s]
-                * max(
-                    calculation["minimum_price_factor"],
-                    1 + drift + common * loading + rng.gauss(0, vol),
+                * math.exp(
+                    drift / calculation["annualization_days"] + common * loading + rng.gauss(0, vol)
                 ),
             )
             row[s] = prices[s]

@@ -41,11 +41,44 @@ class TestCompliance(PortfolioTestSupport):
 
     def test_optimizer_headroom_is_separate_from_hard_limits(self):
         rules = load_rules()
-        rules["optimizer_headroom"] = {"single_issuer": 0.01, "sector": 0.02}
+        rules["optimizer_headroom"] = {
+            "single_issuer": 0.01,
+            "sector": 0.02,
+            "asset_class_band": 0.02,
+        }
         manager = PortfolioManager(rules)
         self.assertAlmostEqual(manager.issuer_target_cap, rules["single_issuer_cap"] - 0.01)
         self.assertAlmostEqual(manager.sector_target_cap, rules["sector_cap"] - 0.02)
+        self.assertAlmostEqual(manager.asset_class_headroom, 0.02)
         self.assertAlmostEqual(rules["single_issuer_cap"], 0.20)
+
+    def test_optimizer_targets_volatility_within_configured_headroom(self):
+        mandate, _, _ = self.portfolio(4)
+        tickers = tuple(ASSETS[:-1])
+        covariance = np.full((len(tickers), len(tickers)), 0.08)
+        manager = PortfolioManager(self.rules)
+        target = manager.propose(
+            mandate,
+            {"CASH": 1.0},
+            self.instruments,
+            {},
+            True,
+            covariance_tickers=tickers,
+            covariance=covariance,
+        )
+        volatility = manager.risk.estimate_volatility(target, tickers, covariance)
+        equity = sum(
+            weight
+            for ticker, weight in target.items()
+            if self.instruments[ticker].asset_class == "Equity"
+        )
+
+        self.assertLessEqual(
+            volatility,
+            self.rules["strategy"]["volatility_target_factor"] * mandate.max_volatility,
+        )
+        self.assertGreaterEqual(equity, mandate.equity_min + manager.asset_class_headroom)
+        self.assertLessEqual(equity, mandate.equity_max - manager.asset_class_headroom)
 
     @settings(max_examples=100, deadline=None, derandomize=True)
     @given(
