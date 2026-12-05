@@ -15,7 +15,7 @@ Each client profile becomes a mandate. Daily market observations update risk and
 
 ## 3. User Interface Design
 
-The static HTML report contains per-tier performance, client NAV paths, compliance decision totals and passive breach events. It requires no server.
+The static report shows tier performance, NAV paths, compliance decisions and passive breach events.
 
 ## 4. System Architecture & Technical Approach
 
@@ -23,7 +23,7 @@ The Python 3.11 pipeline uses focused profiler, analyst, manager, risk, complian
 
 ## 5. Invariants, Concurrency & Edge Conditions
 
-An active breach is a trade that creates or worsens a mandate violation; target is zero. A passive breach results from market movement or a rating event without a trade; it is detected the same day, cured within five trading days, and all trades while open strictly reduce it. An unsuitable trade adds restricted or below-floor credit exposure; target is zero. The 22-test suite covers Hypothesis proposals, a 504-day random-optimizer simulation, accounting, audit tampering/replay, determinism, look-ahead, crashes, perfect correlation, downgrades, withdrawals, delistings, NaNs, infeasible mandates and zero volatility. The simulator remains sequential and does not model scheduled client deposits or withdrawals.
+An active breach is a trade that creates or worsens a mandate violation; target is zero. A passive breach results from market movement or a rating event without a trade; it is detected the same day, cured within five trading days, and all trades while open strictly reduce it. An unsuitable trade adds restricted or below-floor credit exposure; target is zero. The 26-test suite covers Hypothesis proposals, a 504-day random-optimizer simulation, accounting, audit tampering/replay, determinism, look-ahead, crashes, perfect correlation, downgrades, withdrawals, delistings, NaNs, infeasible mandates and zero volatility. The simulator remains sequential and does not model scheduled client deposits or withdrawals.
 
 ## 6. Empirical Benchmarks & Performance Metrics
 
@@ -39,19 +39,19 @@ Seed 42, 504 days and 50 accounts. Optimizer buffers are 1 percentage point belo
 
 Tier 1's near-zero Sharpe is a synthetic-market outcome, not benchmark underperformance: the tier returned 0.04% versus -0.41% for its static benchmark. Across its 14 accounts, equity price moves contributed +$2,147, bond moves -$2,034, and costs were $41.59; cash held back losses during the negative bond/equity periods (cash-versus-risky counterfactual +$319). The generated market has modest positive drift interrupted by common stress periods; eligible AAA bonds and a narrow equity band constrain diversification. There is no Sharpe risk-free-rate bug after correction.
 
-The optimizer buffer reduced passive openings from 582 to 36: issuer-cap 546→0, credit-floor 25→25 and liquidity-buffer 11→11 (no sector breaches either run). All 36 remaining events were cured within one day; uncured and overdue are zero. Total turnover fell from $10,296,322 to $10,141,309 (-$155,014, -1.5%); total costs fell from $5,089 to $5,023 (-$66, -1.3%). The final simulation took 7.56 seconds locally; all 24 tests passed, and independent replay verified 25,200 marks and 2,861 fills. Docker runtime could not be measured because access to Docker Desktop's Linux-engine pipe was denied. Results are synthetic, not live performance.
+The optimizer buffer reduced passive openings from 582 to 36: issuer-cap 546→0, credit-floor 25→25 and liquidity-buffer 11→11 (no sector breaches either run). All 36 remaining events were cured within one day; uncured and overdue are zero. Total turnover fell from $10,296,322 to $10,141,309 (-$155,014, -1.5%); total costs fell from $5,089 to $5,023 (-$66, -1.3%). The local Python 3.11 run took 7.08 seconds; all 26 tests passed, and independent replay verified 25,200 marks and 2,861 fills. Docker runtime could not be measured because access to Docker Desktop's Linux-engine pipe was denied. Results are synthetic, not live performance.
 
 ## 7. Trade-Off Analysis & Scalability Limits
 
-Measured locally on Windows, 504 days, seed 42; timings include independent replay:
+Measured on Windows, 504 days, seed 42; timings include independent replay:
 
 | Accounts | Simulation | Simulation + verifier |
 |---:|---:|---:|
-| 50 | 9.03s | 18.65s |
-| 200 | 49.72s | 83.59s |
-| 500 | 115.05s | 201.21s |
+| 50 | 7.08s | 12.69s |
+| 200 | 28.05s | 49.14s |
+| 500 | 66.67s | 117.38s |
 
-Runtime grows with account-day records; audit replay costs nearly as much as simulation at 500 accounts. Parallel accounts and deterministic shared-order allocation are possible next steps.
+Runtime grows with account-day records; replay costs nearly as much as simulation at 500 accounts. Parallel accounts and deterministic shared-order allocation are possible next steps.
 
 ## 8. AI Assistance Audit Log
 

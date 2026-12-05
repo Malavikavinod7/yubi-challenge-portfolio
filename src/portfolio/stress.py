@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from pathlib import Path
 
 from portfolio.__main__ import ROOT, load_rules, simulate
 from portfolio.scenarios import SCENARIOS
@@ -13,14 +12,24 @@ def main() -> None:
     defaults = rules["run_defaults"]
     results = ROOT / "results"
     for scenario in SCENARIOS:
-        summary = simulate(defaults["days"], defaults["accounts"], defaults["seed"],
-                           rules_path=rules_path, scenario=scenario)
+        summary = simulate(
+            defaults["days"],
+            defaults["accounts"],
+            defaults["seed"],
+            rules_path=rules_path,
+            scenario=scenario,
+        )
         replay = verify(results / "audit.jsonl", results / "summary.json")
-        counts = (summary["active_breaches"], summary["unsuitable_trades"],
-                  summary["passive_breaches_uncured"])
+        counts = (
+            summary["active_breaches"],
+            summary["unsuitable_trades"],
+            summary["passive_breaches_uncured"],
+        )
         if counts != (0, 0, 0) or not replay["verified"]:
             raise RuntimeError(f"{scenario} failed safety checks: {counts}; replay={replay}")
-        print(f"{scenario}: active={counts[0]} unsuitable={counts[1]} uncured_passive={counts[2]} verifier=verified")
+        print(
+            f"{scenario}: active={counts[0]} unsuitable={counts[1]} uncured_passive={counts[2]} verifier=verified"
+        )
 
 
 if __name__ == "__main__":

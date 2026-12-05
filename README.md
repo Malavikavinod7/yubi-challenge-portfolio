@@ -39,4 +39,4 @@ The container runs `portfolio.verify` after the simulation. The independent repl
 
 Price CSV format: `date,<ticker...>` with one row per trading day. Unknown tickers are accepted as generic BBB equities. Client CSV format: `client_id,risk_tier,horizon_years,liquidity_buffer,turnover_cap,esg_exclusions`; exclusions are semicolon-separated sector names. Limits and thresholds live in `config/rules.yaml`.
 
-The implementation uses Python's standard library only, so its dependency lock is empty and runtime package installation is unnecessary. It does not use the requested scientific Python stack or a general numerical optimizer. See `SUBMISSION.md` for other limitations.
+The simulation uses Python's standard library. The locked development groups include Hypothesis, pytest, and Ruff. The allocation method is a deterministic heuristic rather than a general numerical optimizer. See `SUBMISSION.md` for limitations.

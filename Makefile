@@ -4,13 +4,13 @@ run:
 	docker run --rm -v "$(CURDIR)/results:/app/results" yubi-portfolio $(ARGS)
 
 test:
-	uv run --locked --group test python -m unittest discover -s tests -v
+	UV_PROJECT_ENVIRONMENT=.venv/ci uv run --locked --group test --python 3.11 pytest -v
 
 bench:
 	PYTHONPATH=src python -m portfolio --bench
 
 stress:
-	uv run --locked -- python -m portfolio.stress
+	UV_PROJECT_ENVIRONMENT=.venv/ci uv run --locked --python 3.11 python -m portfolio.stress
 
 scale:
-	uv run --locked -- python -m portfolio.scale
+	UV_PROJECT_ENVIRONMENT=.venv/ci uv run --locked --python 3.11 python -m portfolio.scale
