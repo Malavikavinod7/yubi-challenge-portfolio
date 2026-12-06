@@ -1,9 +1,9 @@
 # Problem 5 – Autonomous Portfolio Management System
 
-- Candidate Name: [NAME]
-- Roll Identifier: [ROLL]
-- GitHub Repository: [REPO URL]
-- Target Commit: [SHA]
+- Candidate Name: Malavika Vinod
+- Institution & Roll Identifier: VIT/23BAI10805
+- GitHub Repository Link: https://github.com/Malavikavinod7/yubi-challenge-portfolio
+- Target Commit Hash: see submission form
 
 ## 1. Problem Definition
 
