@@ -1,56 +1,75 @@
-# Problem 5 – Autonomous Portfolio Management System
+# Submission Header: Problem 5 – Autonomous Portfolio Management System
 
-- Candidate Name: Malavika Vinod
-- Institution & Roll Identifier: VIT/23BAI10805
-- GitHub Repository Link: https://github.com/Malavikavinod7/yubi-challenge-portfolio
-- Target Commit Hash: see submission form
+Candidate Name: Malavika Vinod
+Institution & Roll Number: Vellore Institute of Technology | 23BAI10805
+GitHub Repository Link: https://github.com/Malavikavinod7/yubi-challenge-portfolio
+
 
 ## 1. Problem Definition
 
-Manage client accounts over 504 trading days within mandate and suitability limits.
+Manage 50 client accounts for 504 trading days with cooperating agents, with zero compliance breaches and zero unsuitable trades. A risk tier (1–5) fixes each client's asset-class bands, volatility cap, credit floor, issuer and sector caps, and liquidity buffer. Prices and ratings move, so limits can be breached without a trade; the system must cure those too.
 
-## 2. Solution Approach
+## 2. Solution Approach with Use Case
 
-The daily loop marks positions, applies rating events, scans passive breaches and rebalances. Compliance repairs proposals; execution records cent holdings, turnover and costs.
+1. The profile becomes a mandate.
+2. Daily, positions are marked and rating events applied.
+3. Accounts are scanned for passive breaches; a breach triggers a cure rebalance.
+4. The Manager proposes targets; Compliance simulates the post-trade portfolio and approves, repairs (scales the trade toward current holdings) or rejects.
+5. Execution trades with costs; holdings are kept in cents.
+6. Decisions go to a hash-chained audit log and an HTML report.
+
+Trade-offs:
+
+- **Headroom:** the Manager targets 90% of the volatility cap and stays inside band, issuer and sector limits; Compliance enforces the hard limits. Issuer-cap passive breaches fell 546 to 0, at the cost of some unused risk budget.
+- **Full covariance** over per-asset volatility: costlier, but the diagonal version understated risk.
+- **De-risking off by default:** over 20 seeds it lowered Sharpe in tiers 2–5 without reducing drawdown.
 
 ## 3. User Interface Design
 
-The HTML report presents tier performance, NAV paths and compliance events.
+`results/report.html` shows tier performance, NAV paths and compliance events. Limits live in `config/rules.yaml`; CLI flags are in the README.
 
 ## 4. System Architecture & Technical Approach
 
-Python 3.11 and NumPy 2.2.6. `MarketAnalyst` fits trailing Ledoit-Wolf covariance without look-ahead. `RiskAgent` calculates covariance-based portfolio volatility, historical CVaR(95) and current drawdown. It can propose a defensive target after three consecutive stress signals, but de-risking is disabled by default: across 20 seeds it reduced mean Sharpe in tiers 2–5 and did not improve mean drawdown. `verify.py` independently replays the ledger and recomputes covariance.
+Per account, weights w satisfy w ≥ 0, Σw = 1 (no shorting or leverage), asset-class bands, issuer and sector caps, credit floor, cash ≥ buffer, and √(wᵀΣw) ≤ volatility cap. Σ is a Ledoit-Wolf shrunk covariance of trailing returns using data up to the current day only. The Manager is rule-based, not a return optimizer: an equity target inside the tier band, spread equally over eligible names under issuer and sector caps, the rest defensive. If volatility exceeds 90% of the cap, bisection scales the defensive sleeve.
+
+Agents are plain Python classes: Profiler, Analyst, Manager, Risk (volatility, CVaR(95), drawdown), Compliance, Execution. The ledger uses integer cents; the audit log is SHA-256-chained JSONL.
 
 ## 5. Invariants, Concurrency & Edge Conditions
 
-Default run: 504 days, 50 accounts, seed 42, 8.13s. It had zero active breaches, unsuitable trades and uncured passive breaches; all 343 passive breaches were cured within one day. Counts by rule: max volatility 260, equity band 50, credit floor 25, liquidity buffer 8; issuer and sector 0. Rule counts may overlap. Independent replay verified 25,200 marks and 1,457 fills. Each of six stress scenarios passed replay with zero active, unsuitable and uncured breaches. All 34 tests passed. Simulation is sequential; scheduled client cash flows are omitted.
+- **Active breach:** a trade that creates or worsens a violation. Must be 0.
+- **Unsuitable trade:** a trade moving a portfolio away from its mandate. Must be 0.
+- **Passive breach:** market-caused; detected the same day, cured within a configured number of days; while open, only reducing trades are allowed.
+- NAV equals cash plus holdings to the cent; no negative positions.
+- verify.py replays the ledger and recomputes covariance and all rules without agent code.
+
+Default run (50 accounts, seed 42, 8.13s): 0 active, 0 unsuitable, 0 uncured. 343 passive breaches, all cured within a day (volatility 260, equity band 50, credit floor 25, liquidity buffer 8). 
+
+All 34 tests pass, including a Hypothesis test on Compliance, a random-weights full run, a sabotage test the verifier must catch, tamper detection, no look-ahead and determinism. Six stress scenarios (crash_40, rate_shock, downgrade_wave, mass_withdrawal, liquidity_freeze, correlation_one) pass. Not modeled: scheduled client cash flows, default losses.
 
 ## 6. Empirical Benchmarks & Performance Metrics
 
-Market calibration used generated prices for seeds 0–19, 504 days per seed, Windows, Python 3.11.18 and NumPy 2.2.6. Regimes are 75% normal / 25% stressed. Annual log excess-return targets are 5% equity, 1% investment-grade (including government) and 3% high-yield; stressed log returns are -20%, -5% and -10%. Normal drift makes the regime-weighted log drift equal each target. CASH is flat at 0% and is the Sharpe risk-free series. Prices apply `exp(mu + epsilon)` with mean-zero shocks and no half-variance correction. Implied annual arithmetic returns are 11.14% equity, 1.37% IG/government and 3.37% HY. Government and HY each have one ticker. Rating downgrades change eligibility only; default losses are not modeled.
+Windows, Python 3.11, NumPy 2.2.6, 12th Gen Intel Core i5-12500H; generated prices, seeds 0–19, $100,000 accounts. Regimes 75% normal / 25% stressed; annual log excess-return targets 5% equity, 1% investment-grade, 3% high-yield; cash 0%. Static benchmark: tier-eligible targets, rebalanced every 21 days with the same costs. Mean ± SD, Sharpe / max drawdown:
 
-Across seeds 0–19, results average $100,000 accounts. Sharpe and max drawdown are mean ± sample SD; turnover and costs are per-account means. Static uses tier-eligible targets, rebalanced every 21 days with the same execution costs.
+| Tier | Active | Static |
+|---|---|---|
+| 1 | 0.31±0.65 / 5.4±2.1% | 0.28±0.66 / 8.4±3.4% |
+| 2 | 0.47±0.70 / 8.8±4.1% | 0.30±0.70 / 9.7±4.4% |
+| 3 | 0.52±0.71 / 11.9±5.3% | 0.35±0.69 / 13.8±5.9% |
+| 4 | 0.52±0.68 / 15.1±6.2% | 0.38±0.69 / 17.3±7.1% |
+| 5 | 0.46±0.69 / 19.4±8.0% | 0.38±0.69 / 18.3±7.4% |
 
-| Tier | Active Sharpe / max drawdown | Static Sharpe / max drawdown | No de-risk Sharpe / max drawdown | Active turnover / costs | Static turnover / costs |
-|---:|---:|---:|---:|---:|---:|
-| 1 | 0.31 ± 0.65 / 5.4% ± 2.1% | 0.28 ± 0.66 / 8.4% ± 3.4% | 0.31 ± 0.65 / 5.4% ± 2.1% | $101.1k / $73.72 | $46.3k / $28.42 |
-| 2 | 0.47 ± 0.70 / 8.8% ± 4.1% | 0.30 ± 0.70 / 9.7% ± 4.4% | 0.49 ± 0.71 / 8.8% ± 4.1% | $181.4k / $110.81 | $52.3k / $27.25 |
-| 3 | 0.52 ± 0.71 / 11.9% ± 5.3% | 0.35 ± 0.69 / 13.8% ± 5.9% | 0.54 ± 0.71 / 11.8% ± 5.4% | $225.6k / $125.54 | $66.0k / $22.53 |
-| 4 | 0.52 ± 0.68 / 15.1% ± 6.2% | 0.38 ± 0.69 / 17.3% ± 7.1% | 0.53 ± 0.67 / 14.9% ± 6.2% | $255.6k / $130.76 | $76.6k / $17.10 |
-| 5 | 0.46 ± 0.69 / 19.4% ± 8.0% | 0.38 ± 0.69 / 18.3% ± 7.4% | 0.47 ± 0.71 / 19.3% ± 8.1% | $230.8k / $93.72 | $79.2k / $15.89 |
+Sharpe gaps are small against the seed spread; the drawdown reduction in tiers 1–4 is the clearer benefit. Tier 5 active drawdown is higher, and active costs more (tier 3: $125.54 vs $22.53).
 
 ## 7. Trade-Off Analysis & Scalability Limits
 
-Windows, seed 42, 504 days; end-to-end includes independent replay:
-
-| Accounts | Simulation | Simulation + verifier |
-|---:|---:|---:|
-| 50 | 7.82s | 13.20s |
-| 200 | 32.33s | 53.58s |
-| 500 | 74.42s | 127.56s |
-
-At 10× accounts, simulation takes 9.5× longer; replay adds 53.14s at 500. Daily per-account valuation and compliance loops dominate; replay independently processes each account-day. Future work could batch those loops and stream verifier state without sharing rule code.
+Simulation / with verifier: 50 accounts 7.82s / 13.20s; 200 accounts 32.33s / 53.58s; 500 accounts 74.42s / 127.56s. 10× accounts takes 9.5× longer, close to the 3-minute limit end-to-end; the sequential per-account daily loop is the bottleneck. Remedy: a process pool across accounts, one model portfolio per tier with client adjustments, streaming verifier state.
 
 ## 8. AI Assistance Audit Log
 
-Codex and Claude assisted implementation and review. Diagonal-only covariance understated volatility; the original `correlation_one` changed price paths without asserting higher measured volatility. Return and Sharpe now include initial execution costs and use daily excess returns. The static benchmark changed from fee-free buy-and-hold to scheduled rebalancing with the same costs. Tests and independent replay validated the fixes; see `notes/ai_audit.md`.
+Tools: Codex (implementation), Claude (design review, test planning), GitHub Copilot (publishing to GitHub).
+
+- **Diagonal covariance:** generated RiskAgent summed (wᵢσᵢ)², ignoring correlations. I found it reading the code; correlation_one had passed because it asserted no volatility increase. Fixed with √(wᵀΣw) everywhere plus a hand-computed two-asset test.
+- **Sharpe:** initial execution costs omitted; fixed.
+- **Static benchmark:** fee-free buy-and-hold flattered the comparison; now rebalanced with the same costs.
+
+Details: notes/ai_audit.md.
