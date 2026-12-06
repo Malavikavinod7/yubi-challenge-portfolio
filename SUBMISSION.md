@@ -1,8 +1,11 @@
 # Submission Header: Problem 5 - Autonomous Portfolio Management System
 
 Candidate Name: Malavika Vinod
+
 Institution & Roll Number: Vellore Institute of Technology| 23BAI10805
+
 GitHub Repository Link: https://github.com/Malavikavinod7/yubi-challenge-portfolio
+
 Target Commit Hash: see submission form
 
 ## 1. Problem Definition
